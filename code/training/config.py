@@ -1,14 +1,14 @@
 import torch
 
 class Config:
-    def __init__(self, batch_size=128, enc_in=15, n_hidden=32):
+    def __init__(self, batch_size=128, enc_in=17, n_hidden=32):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.batch_size = batch_size
         self.enc_in = enc_in
         self.hidden_size = n_hidden
         self.batch_first = True 
         self.num_layers = 3
-        self.input_size = 15
+        self.input_size = 17
         self.output_size = 1
         self.seq_len = 12
         self.initial_forget_bias = 0
