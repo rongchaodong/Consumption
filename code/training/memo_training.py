@@ -8,6 +8,7 @@ import logging
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from lstm import LSTM
+from transformer import Transformer
 
 
 config = Config()
@@ -130,6 +131,8 @@ logger = logging.getLogger()
 #model selection
 if args.model == 'lstm':
     model = LSTM(config).to(config.device)
+elif args.model == 'transformer':
+    model = Transformer(config).to(config.device)
 
 if args.model == 'hierarchy' and args.data_type == "random" and not args.simulated:
     print("cannot train hierarchy model in random dataset!")
@@ -304,10 +307,10 @@ def main():
                     train_years = range(warm_up, 1999)
                     test_years = range(1999, 2019)
             else: # other models, same dataset handler
-                train_years = range(1990, 2005)
+                train_years = range(1990, 2000)
                 train_dataset = TemporalDataset(train_years, "seq", train=True)
                 train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True)
-                test_years = range(2005, 2010)
+                test_years = range(2000, 2010)
                 test_dataset = TemporalDataset(test_years, "seq", train=False)
                 test_dataset.mean_vals = train_dataset.mean_vals
                 test_dataset.std_vals = train_dataset.std_vals

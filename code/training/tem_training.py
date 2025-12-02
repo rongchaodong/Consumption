@@ -8,6 +8,7 @@ import logging
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from lstm import LSTM
+from transformer import Transformer
 
 
 config = Config()
@@ -130,6 +131,8 @@ logger = logging.getLogger()
 #model selection
 if args.model == 'lstm':
     model = LSTM(config).to(config.device)
+elif args.model == 'transformer':
+    model = Transformer(config).to(config.device)
 
 if args.model == 'hierarchy' and args.data_type == "random" and not args.simulated:
     print("cannot train hierarchy model in random dataset!")
