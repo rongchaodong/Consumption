@@ -1,2 +1,7 @@
 Dataset/
 data_processed/
+log/
+figure/
+model_save/
+*.csv
+__pycache__/
