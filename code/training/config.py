@@ -28,17 +28,44 @@ class Config:
         self.factor = 3
         self.embed = "time"
         self.freq = 'd'
-        self.d_model = 64
         self.d_ff = 4*self.d_model
         self.c_out = 1
         self.activation = 'relu'
         self.output_attention = False
-        self.pred_len = 365
+        self.pred_len = 12
         self.task_name = 'long_term_forecast'
-        # --- NEW: Hierarchical Model Config ---
-        self.max_num_years = 40  # 训练+测试的总年份跨度，用于位置编码
-        self.meta_n_heads = 1      # 元转换器的头数
-        self.meta_num_layers = 1   # 元转换器的层数
-        self.att_inter_years = 2
+
+        # TimeMixer
+        self.down_sampling_window = 2   # default is 2
+        self.channel_independence = 0   # 0: False 17->1，1: True 17->17, indenpendent processing per channel
+        self.moving_avg = 25            # daily data is 30 to divide the 365 into nearly 12 months
+        
+        self.down_sampling_layers = 3   # (365 -> 182 -> 91 -> 45)
+        self.down_sampling_method = 'avg' # 'avg', 'max', 'conv', defalut 'avg'
+        self.decomp_method = 'moving_avg' # 'moving_avg' or 'dft_decomp'
+        self.use_norm = 1        # 1: use Normalize, 0: otherwise
+
+        # P-sLSTM
+        self.channel = enc_in
+        self.conv1d_kernel_size = 4 # default 4 in the code
+        self.patch_size = 3
+        self.stride = 8         # default 8 in the code
+        self.embedding_dim = self.d_model
+        self.num_blocks = 2
+        self.num_heads = 4
+
+        # DUET
+        self.CI = 0  # Channel Independence: 0->False, 1->True
+        self.fc_dropout = 0.1
+        self.num_experts = 2
+        self.output_attention = False
+        self.noisy_gating = True
+        self.k = 1
+
+
+        # --- Hierarchical Model Config ---
+        self.max_num_years = 40  
+        self.data_source = 'seq'
+        self.data_type = 'seq'
 
         self.num_context_years = 4

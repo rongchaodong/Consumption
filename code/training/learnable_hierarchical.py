@@ -877,12 +877,20 @@ class Hierarchical(nn.Module):
             attention_weights: [B, context_len]
         """
         batch_size, context_len, seq_len = historical_targets.shape
+
+        mask = ~torch.isnan(historical_targets)
+        historical_targets = torch.nan_to_num(historical_targets, nan=0.0)
         
         # Compute MSE loss between predictions and historical targets
         mse_loss = F.mse_loss(predictions.squeeze(-1), historical_targets, reduction='none')  # [B, context_len, 365]
         
         # Average over sequence dimension
         mse_loss = torch.mean(mse_loss, dim=2)  # [B, context_len]
+
+        mse_loss = mse_loss * mask.float()
+        valid_counts = mask.float().sum(dim=2)
+        valid_counts = torch.clamp(valid_counts, min=1.0)
+        mse_loss = mse_loss.sum(dim=2) / valid_counts
         
         # Weighted sum using attention weights
         weighted_loss = torch.sum(attention_weights * mse_loss, dim=1)  # [B,]

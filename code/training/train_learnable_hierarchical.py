@@ -66,6 +66,9 @@ def train_learnable_hierarchical(epochs: int, train_dataloader: DataLoader, test
         for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in train_dataloader:
             if torch.isnan(batch_x_current).any():
                 continue
+
+            if torch.all(torch.isnan(batch_historical_targets)):
+                continue
             
             # Forward pass
             predictions, total_loss, inner_loss, contrastive_loss = model(
@@ -76,7 +79,8 @@ def train_learnable_hierarchical(epochs: int, train_dataloader: DataLoader, test
             )
             
             # Compute main task loss
-            main_loss = criterion(predictions, batch_y)
+            mask = ~torch.isnan(batch_y)
+            main_loss = criterion(predictions[mask], batch_y[mask])
             total_loss = main_loss + total_loss
             
             optimizer.zero_grad()
@@ -100,6 +104,9 @@ def train_learnable_hierarchical(epochs: int, train_dataloader: DataLoader, test
         
         with torch.no_grad():
             for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
+                if torch.all(torch.isnan(batch_historical_targets)):
+                    print("All historical targets are NaN, skipping this batch.")
+                    continue
                 predictions, _, _, _ = model(
                     batch_x_current, 
                     batch_historical_inputs, 
@@ -138,7 +145,7 @@ def train_learnable_hierarchical(epochs: int, train_dataloader: DataLoader, test
                 import time
                 time.sleep(1)
                 torch.save(record_param, f'../model_save/hierarchical/base_obs.pth')
-                save_location_weights(model, f'../model_save/hierarchical/location_weights_obs.pth')
+                # save_location_weights(model, f'../model_save/hierarchical/location_weights_obs.pth')
                 logger.info(f"New best model and location weights saved at epoch {epoch} with R2 = {r2:.4f}")
         else:
             wait += 1
@@ -213,51 +220,17 @@ def main():
     
     else:  # FLUXNET data
         if args.type == "temporal":
-            # Load FLUXNET data
-            test_x = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/test_data_x.npy'), dtype=torch.float32)
-            test_y = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/test_data_y.npy'), dtype=torch.float32)
-            train_x = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/train_data_x.npy'), dtype=torch.float32)
-            train_y = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/train_data_y.npy'), dtype=torch.float32)
-            
-            # Normalize
-            mean = torch.tensor(np.load('../../data/TEM-MDM/mean_vals.npy'))
-            std = torch.tensor(np.load('../../data/TEM-MDM/std_vals.npy'))
-            test_x = (test_x - mean) / std
-            train_x = (train_x - mean) / std
-            
-            # Create simplified dataset for FLUXNET (no historical data needed)
-            class FLUXNETHierarchicalDataset(Dataset):
-                def __init__(self, x, y, config):
-                    self.x = x
-                    self.y = y
-                    self.config = config
-                    # For FLUXNET, the number of locations is the number of samples
-                    self.max_locations = len(self.y)
-                
-                def __len__(self):
-                    return len(self.y)
-                
-                def __location_length__(self):
-                    return self.max_locations
-                
-                def __getitem__(self, idx):
-                    # For FLUXNET, we don't use historical data, just current data
-                    x_current = self.x[idx]  # (365, 15) - all features
-                    # Create dummy historical inputs (not used in FLUXNET training)
-                    historical_inputs = torch.zeros(config.num_context_years, 365, 15, device=config.device)
-                    historical_targets = torch.zeros(config.num_context_years, 365, device=config.device)
-                    
-                    return x_current, historical_inputs, self.y[idx], historical_targets, torch.tensor(idx, dtype=torch.long)
-            
-            train_dataset = FLUXNETHierarchicalDataset(train_x.to(config.device), train_y.to(config.device), config)
-            test_dataset = FLUXNETHierarchicalDataset(test_x.to(config.device), test_y.to(config.device), config)
-            
+            from dataset import FluxnetHierarchicalDataset
+            train_dataset = FluxnetHierarchicalDataset(config, mode='train')
+            test_dataset = FluxnetHierarchicalDataset(config, mode='test')
+            test_dataset.mean_vals = train_dataset.mean_vals
+            test_dataset.std_vals = train_dataset.std_vals
             train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
             
             # Create model with the actual dataset
             model = LearnableHierarchicalWrapper(
-                input_dim=config.input_size,  # 15 features
+                input_dim=config.input_size,  # 17 features
                 annual_hidden_dim=args.annual_hidden_size,
                 daily_hidden_dim=args.daily_hidden_size,
                 output_dim=config.output_size,
