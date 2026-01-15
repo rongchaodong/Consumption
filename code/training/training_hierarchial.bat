@@ -9,36 +9,24 @@ if %errorlevel% neq 0 (
 echo activating done.
 echo.
 
-echo training hierarchy ---
-python train_learnable_hierarchical.py --type temporal --simulated --data_type seq --epoch 200 --context_years 2
-echo.
+set RUNS=3
 
-echo training hierarchy ---
-python train_learnable_hierarchical.py --type temporal --simulated --data_type seq --epoch 200 --context_years 4
-echo.
+set DATASETS=MeMo TEM
 
-echo training hierarchy ---
-python train_learnable_hierarchical.py --type temporal --simulated --data_type seq --epoch 200 --context_years 6
-echo.
+set MODELS=lstm pslstm transformer pyraformer itransformer tsmixer timemixer duet patchtst
 
-echo training hierarchy ---
-python train_learnable_hierarchical.py --type temporal --simulated --data_type seq --epoch 200 --context_years 8
-echo.
-
-echo training hierarchy ---
-python train_learnable_hierarchical.py --data_set MeMo--type temporal --simulated --data_type seq --epoch 200 --context_years 1
-echo.
-
-echo training hierarchy ---
-python train_learnable_hierarchical.py --data_set MeMo --type temporal --simulated --data_type seq --epoch 200 --context_years 2
-echo.
-
-echo training hierarchy ---
-python train_learnable_hierarchical.py --data_set MeMo--type temporal --simulated --data_type seq --epoch 200 --context_years 3
-echo.
-
-echo training hierarchy ---
-python train_learnable_hierarchical.py --data_set MeMo --type temporal --simulated --data_type seq --epoch 200 --context_years 4
-echo.
+for %%d in (%DATASETS%) do (
+    for %%m in (%MODELS%) do (
+        echo ----------------------------------------------------------------
+        echo Training model: %%m | Dataset: %%d | Loops: %RUNS%
+        echo ----------------------------------------------------------------
+        
+        for /L %%i in (1,1,%RUNS%) do (
+            echo Run %%i of %RUNS% ...
+            python .\train_learnable_hierarchical.py --simulated --model %%m --epoch 200 --data_set %%d --context_years 4
+        )
+        echo.
+    )
+)
 
 call conda deactivate
