@@ -9,41 +9,29 @@ if %errorlevel% neq 0 (
 echo activating done.
 echo.
 
-echo training lstm ---
-python .\base_model.py --model lstm --dataset FLUXNET --epoch 1000
-echo.
+set RUNS=3
 
-echo training pslstm ---
-python .\base_model.py --model pslstm --epoch 1000 --dataset FLUXNET
-echo.
+set DATASETS=FLUXNET
 
-echo training transformer ---
-python .\base_model.py  --model transformer --epoch 1000 --dataset FLUXNET
-echo.
+set MODELS=lstm pslstm transformer pyraformer itransformer tsmixer timemixer duet patchtst
 
+for %%d in (%DATASETS%) do (
+    for %%m in (%MODELS%) do (
+        echo ----------------------------------------------------------------
+        echo Training model: %%m | Dataset: %%d | Loops: %RUNS%
+        echo ----------------------------------------------------------------
+        
+        for /L %%i in (1,1,%RUNS%) do (
+            echo Run %%i of %RUNS% ...
+            python .\base_model.py --model %%m --epoch 1000 --dataset %%d
+        )
+        echo.
+    )
+)
 
-echo training pyraformer ---
-python .\base_model.py --model pyraformer --epoch 1000 --dataset FLUXNET
-echo.
-
-echo training itransformer ---
-python .\base_model.py --model itransformer --epoch 1000 --dataset FLUXNET
-echo.
-
-echo training tsmixer ---
-python .\base_model.py --model tsmixer --epoch 1000 --dataset FLUXNET
-echo.
-
-echo training timemixer ---
-python .\base_model.py --model timemixer --epoch 1000 --dataset FLUXNET
-echo.
-
-echo training duet ---
-python .\base_model.py --model duet --epoch 1000 --dataset FLUXNET
-echo.
-
-echo training patchtst ---
-python .\base_model.py --model patchtst --epoch 1000 --dataset FLUXNET
-echo.
+for /L %%i in (1,1,%RUNS%) do (
+    echo Run %%i of %RUNS% ...
+    python .\train_learnable_hierarchical_fluxnet.py
+)
 
 call conda deactivate

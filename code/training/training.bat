@@ -1,3 +1,4 @@
+@echo off
 echo activating conda 'consumption'...
 call conda activate consumption
 
@@ -9,41 +10,24 @@ if %errorlevel% neq 0 (
 echo activating done.
 echo.
 
-echo training lstm ---
-python .\base_model.py --simulated --model lstm --epoch 200
-echo.
+set RUNS=3
 
-echo training pslstm ---
-python .\base_model.py --simulated --model pslstm --epoch 200 --dataset MeMo
-echo.
+set DATASETS=MeMo TEM
 
-echo training transformer ---
-python .\base_model.py  --simulated --model transformer --epoch 200 --dataset MeMo
-echo.
+set MODELS=lstm pslstm transformer pyraformer itransformer tsmixer timemixer duet patchtst
 
-
-echo training pyraformer ---
-python .\base_model.py --simulated --model pyraformer --epoch 200 --dataset MeMo
-echo.
-
-echo training itransformer ---
-python .\base_model.py --simulated --model itransformer --epoch 200 --dataset MeMo
-echo.
-
-echo training tsmixer ---
-python .\base_model.py --simulated --model tsmixer --epoch 200 --dataset MeMo
-echo.
-
-echo training timemixer ---
-python .\base_model.py --simulated --model timemixer --epoch 200 --dataset MeMo
-echo.
-
-echo training duet ---
-python .\base_model.py --simulated --model duet --epoch 200 --dataset MeMo
-echo.
-
-echo training patchtst ---
-python .\base_model.py --simulated --model patchtst --epoch 200 --dataset MeMo
-echo.
+for %%d in (%DATASETS%) do (
+    for %%m in (%MODELS%) do (
+        echo ----------------------------------------------------------------
+        echo Training model: %%m | Dataset: %%d | Loops: %RUNS%
+        echo ----------------------------------------------------------------
+        
+        for /L %%i in (1,1,%RUNS%) do (
+            echo Run %%i of %RUNS% ...
+            python .\base_model.py --simulated --model %%m --epoch 200 --dataset %%d
+        )
+        echo.
+    )
+)
 
 call conda deactivate
