@@ -9,7 +9,7 @@ import logging
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
-from dataset import TEMTemporalDataset, MeMoTemporalDataset, FluxnetBaselineDataset
+from dataset import TEMTemporalDataset, MeMoTemporalDataset, FluxnetBaselineDataset, ChamberBaselineDataset
 
 
 config = Config()
@@ -93,6 +93,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
             if not args.simulated:
                 batch_y = batch_y.squeeze(-1)
                 mask = ~torch.isnan(batch_y)
+                if prediction.shape != mask.shape:
+                    prediction = prediction.unsqueeze(0)
                 loss = criterion(prediction[mask], batch_y[mask])
             else:
                 loss = criterion(prediction, batch_y)
@@ -186,6 +188,12 @@ def main():
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
             best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
         elif args.dataset == "chamber":
-            pass
+            train_dataset = ChamberBaselineDataset(config, mode='train')
+            train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
+            test_dataset = ChamberBaselineDataset(config, mode='test')
+            test_dataset.mean_vals = train_dataset.mean_vals
+            test_dataset.std_vals = train_dataset.std_vals
+            test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
+            best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
 if __name__ == "__main__":
     main()

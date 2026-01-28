@@ -10,7 +10,7 @@ import time
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from learnable_hierarchical import LearnableHierarchicalWrapper
-from dataset import FluxnetHierarchicalDataset
+from dataset import FluxnetHierarchicalDataset, ChamberHierarchicalDataset
 
 config = Config()
 criterion = nn.MSELoss()
@@ -24,12 +24,13 @@ parser.add_argument("--daily_hidden_size", type=int, default=8, help="Hidden siz
 parser.add_argument("--inner_loss_weight", type=float, default=1.0, help="Weight for inner model loss")
 parser.add_argument("--context_years", type=int, default=1, help="Number of context years for hierarchical model")
 parser.add_argument("--pretrained", action="store_true", help="Use pretrained model for fine-tuning")
+parser.add_argument("--dataset", type=str, default="fluxnet", help="Dataset selection: fluxnet, chamber")
 args = parser.parse_args()
 
 config.num_context_years = args.context_years
 # Setup logging
 logging.basicConfig(
-    filename=f"log/finetune/learnable_fluxnet_memo_finetune_{args.model}.log",
+    filename=f"log/finetune/learnable_memo_{args.dataset}.log",
     filemode="a",
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO
@@ -171,7 +172,7 @@ def train_learnable_hierarchical(epochs: int, train_dataloader: DataLoader, test
             if args.pretrained:
                 torch.save(record_param, f'../model_save/{args.model}/base_memo_finetune.pth')
             else:
-                torch.save(record_param, f'../model_save/{args.model}/base_obs_norm_le.pth')
+                torch.save(record_param, f'../model_save/{args.model}/base_{args.dataset}.pth')
             logger.info(f"New best model saved at epoch {epoch} with R2 = {r2:.4f}")
         else:
             wait += 1
@@ -187,8 +188,12 @@ def main():
     global model, optimizer, scheduler
     logger.info(f'Training learnable hierarchical fluxnet model with {config.num_context_years} context years')
     
-    train_dataset = FluxnetHierarchicalDataset(config, mode='train')
-    test_dataset = FluxnetHierarchicalDataset(config, mode='test')
+    if args.dataset == "fluxnet":
+        train_dataset = FluxnetHierarchicalDataset(config, mode='train')
+        test_dataset = FluxnetHierarchicalDataset(config, mode='test')
+    elif args.dataset == "chamber":
+        train_dataset = ChamberHierarchicalDataset(config, mode='train')
+        test_dataset = ChamberHierarchicalDataset(config, mode='test')
     
     if args.model == "lstm_embedding":
         pass
@@ -205,6 +210,7 @@ def main():
         
     if args.pretrained:
         pretrained_model_path = '../model_save/hierarchical/base_model-MeMo-seq-2.pth'
+        # pretrained_model_path = '../model_save/hierarchical/base_model-TEM-MDM-seq-4.pth'
         model = load_pretrained_model(pretrained_model_path, model)
         logger.info("Loaded pretrained model for fine-tuning.")
         # exit()

@@ -9,7 +9,7 @@ import logging
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
-from dataset import FluxnetBaselineDataset
+from dataset import FluxnetBaselineDataset, ChamberBaselineDataset
 
 
 config = Config()
@@ -21,13 +21,15 @@ parser.add_argument("--data_type", type=str, default="seq", help="Model selectio
 parser.add_argument("--epoch", type=int, default=1000, help="Training epoches")
 parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 parser.add_argument("--context", type=int, default=4, help="Length of context year as prior knowledge used in hierarchy model")
+parser.add_argument("--dataset", type=str, default="chamber", help="Dataset selection: chamber or fluxnet")
+parser.add_argument("--pretrain_source", type=str, default="tem", help="Pretraining dataset: tem or memo")
 args = parser.parse_args()
 
 config.num_context_years = args.context
 
 
 logging.basicConfig(
-    filename=f"log/finetune/{args.data_type}_{args.model}.log",
+    filename=f"log/finetune/{args.model}_{args.pretrain_source}_{args.dataset}.log",
     filemode="a",
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO 
@@ -55,7 +57,10 @@ elif args.model == 'pslstm':
 elif args.model == 'duet':
     model = DUET(config).to(config.device)
 
-path = f'../model_save/{args.model}/base.pth'
+if args.pretrain_source == "tem":
+    path = f'../model_save/{args.model}/base.pth'
+else:
+    path = f'../model_save/{args.model}/memo_base.pth'
 model.load_state_dict(torch.load(path, weights_only=True, map_location=config.device))
 
 optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -84,6 +89,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
 
             batch_y = batch_y.squeeze(-1)
             mask = ~torch.isnan(batch_y)
+            if prediction.shape != mask.shape:
+                prediction = prediction.unsqueeze(0)
             loss = criterion(prediction[mask], batch_y[mask])
 
             optimizer.zero_grad()
@@ -140,8 +147,12 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
     return best_nrmse, best_r2
 
 def main():
-    test_dataset = FluxnetBaselineDataset(config, mode='test')
-    train_dataset = FluxnetBaselineDataset(config, mode='train')
+    if args.dataset == "chamber":
+        test_dataset = ChamberBaselineDataset(config, mode='test')
+        train_dataset = ChamberBaselineDataset(config, mode='train')
+    else:
+        test_dataset = FluxnetBaselineDataset(config, mode='test')
+        train_dataset = FluxnetBaselineDataset(config, mode='train')
     test_dataset.mean_vals = train_dataset.mean_vals
     test_dataset.std_vals = train_dataset.std_vals
     train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)

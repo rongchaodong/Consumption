@@ -351,3 +351,200 @@ class FluxnetHierarchicalDataset(Dataset):
             historical_targets.to(self.config.device),
             torch.tensor(location_id, dtype=torch.long).to(self.config.device)
         )
+    
+
+
+class ChamberBaselineDataset(Dataset):
+    def __init__(self, config, mode='train'):
+        self.config = config
+        self.mode = mode
+        
+        data_dir = '../../data_processed/chamber/site_centric/'
+        
+        with open(os.path.join(data_dir, 'all_data_cache.pkl'), 'rb') as f:
+            self.all_data_cache = pickle.load(f)
+            
+        if mode == 'train':
+            with open(os.path.join(data_dir, 'train_samples.pkl'), 'rb') as f:
+                self.samples = pickle.load(f)
+        elif mode == 'test':
+            with open(os.path.join(data_dir, 'test_samples.pkl'), 'rb') as f:
+                self.samples = pickle.load(f)
+        else:
+            raise ValueError(f"Mode '{mode}' not recognized. Use 'train' or 'test'.")
+
+        self.mean_vals = None
+        self.std_vals = None
+
+        if mode == 'train':
+            x_train = []
+            for i in range(len(self.samples)):
+                site_name, target_year = self.samples[i]
+                data = self.all_data_cache[site_name][target_year]['input']
+                x_train.append(data)
+            x_train = np.concatenate(x_train, axis=0)
+            
+            self.mean_vals = np.mean(x_train, axis=(0, 1))
+            self.std_vals = np.std(x_train, axis=(0, 1))
+            print("mean vals:", self.mean_vals)
+            print("std vals:", self.std_vals)
+        
+        print(f"Loaded baseline {mode} dataset with {len(self.samples)} samples.")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        site_name, target_year = self.samples[idx]
+        
+        data = self.all_data_cache[site_name][target_year]
+        x_raw = data['input']
+        y_raw = data['output']
+        
+        x_normalized = (x_raw - self.mean_vals) / self.std_vals
+        y_normalized = y_raw
+        
+        x_tensor = torch.tensor(x_normalized, dtype=torch.float32)
+        y_tensor = torch.tensor(y_normalized, dtype=torch.float32)
+        
+        return x_tensor.to(self.config.device), y_tensor.to(self.config.device)
+    
+class ChamberHierarchicalDataset(Dataset):
+    def __init__(self, config, mode='train'):
+        self.config = config
+        self.mode = mode
+        
+        data_dir = '../../data_processed/chamber/site_centric/'
+        self.mean_vals = None
+        self.std_vals = None
+        self.y_mean = None
+        self.y_std = None
+        
+        import os
+        with open(os.path.join(data_dir, 'all_data_cache.pkl'), 'rb') as f:
+            self.all_data_cache = pickle.load(f)
+            
+        with open(os.path.join(data_dir, 'site_to_id_map.pkl'), 'rb') as f:
+            self.site_to_id_map = pickle.load(f)
+            
+        if mode == 'train':
+            with open(os.path.join(data_dir, 'train_samples.pkl'), 'rb') as f:
+                self.samples = pickle.load(f)
+        elif mode == 'test':
+            with open(os.path.join(data_dir, 'test_samples.pkl'), 'rb') as f:
+                self.samples = pickle.load(f)
+        else:
+            raise ValueError(f"Mode '{mode}' not recognized. Use 'train' or 'test'.")
+        
+        self.max_locations = len(self.site_to_id_map)
+
+        if mode == 'train':
+            x_train = []
+            for i in range(len(self.samples)):
+                site_name, target_year = self.samples[i]
+                data = self.all_data_cache[site_name][target_year]['input']
+                x_train.append(data)
+            x_train = np.concatenate(x_train, axis=0)
+            
+            self.mean_vals = np.mean(x_train, axis=(0, 1))
+            self.std_vals = np.std(x_train, axis=(0, 1))
+            print("mean vals:", self.mean_vals)
+            print("std vals:", self.std_vals)
+        
+
+        print(f"Loaded {mode} dataset with {len(self.samples)} samples from {self.max_locations} unique sites.")
+
+    def __len__(self):
+        return len(self.samples)
+    
+    def __location_length__(self):
+        return self.max_locations
+
+    def __getitem__(self, idx):
+        site_name, target_year = self.samples[idx]
+        
+        location_id = self.site_to_id_map[site_name]
+        
+        current_data = self.all_data_cache[site_name][target_year]
+        
+        x_current_raw = current_data['input']
+        x_current = (x_current_raw - self.mean_vals) / self.std_vals
+        
+        y_target_raw = current_data['output']
+
+        # if self.mode == 'train':
+        #     y_target_raw = np.sign(y_target_raw) * np.log1p(np.abs(y_target_raw))
+        #     y_target = (y_target_raw - self.y_mean) / self.y_std
+        # else:
+        y_target = y_target_raw
+        
+        x_current = torch.tensor(x_current, dtype=torch.float32)
+        y_target = torch.tensor(y_target, dtype=torch.float32).squeeze(-1)
+
+        historical_inputs = []
+        historical_targets = []
+        
+        site_data = self.all_data_cache[site_name]
+        
+        available_hist_years = sorted(
+            [y for y in site_data.keys() if y < target_year], 
+            reverse=True
+        )
+        
+        for i in range(self.config.num_context_years):
+            if i < len(available_hist_years):
+                hist_year = available_hist_years[i]
+                hist_data = site_data[hist_year]
+                
+                hist_input_raw = hist_data['input']
+                hist_input = (hist_input_raw - self.mean_vals) / self.std_vals
+                # print("current year:", target_year, "hist_year:", hist_year)
+                # print("hist_input: ", hist_input[150][:9])
+                
+                hist_target_raw = hist_data['output']
+                # if self.mode == 'train':
+                #     hist_target_raw = np.sign(hist_target_raw) * np.log1p(np.abs(hist_target_raw))
+                #     hist_target = (hist_target_raw - self.y_mean) / self.y_std
+                # else:
+                hist_target = hist_target_raw
+
+                historical_inputs.append(torch.tensor(hist_input, dtype=torch.float32))
+                historical_targets.append(torch.tensor(hist_target, dtype=torch.float32))
+                
+            else:
+                if len(available_hist_years) > 0:
+                    earliest_year = available_hist_years[-1] 
+                    earliest_data = site_data[earliest_year]
+                    
+                    earliest_input_raw = earliest_data['input']
+                    earliest_input = (earliest_input_raw - self.mean_vals) / self.std_vals
+
+                    # print("current year:", target_year, "earliest_year:", earliest_year)
+                    # print("earliest_input: ", earliest_input[150][:9])
+                    
+                    earliest_target_raw = earliest_data['output']
+                    # if self.mode == 'train':
+                    #     earliest_target_raw = np.sign(earliest_target_raw) * np.log1p(np.abs(earliest_target_raw))
+                    #     earliest_target = (earliest_target_raw - self.y_mean) / self.y_std
+                    # else:
+                    earliest_target = earliest_target_raw
+
+                    historical_inputs.append(torch.tensor(earliest_input, dtype=torch.float32))
+                    historical_targets.append(torch.tensor(earliest_target, dtype=torch.float32))
+                else:
+                    # print("Warning: No historical data available for site:", site_name, "year:", target_year)
+                    # print("should not happen if data is prepared correctly.")
+                    historical_inputs.append(x_current)
+                    historical_targets.append(y_target)
+        
+        # exit()
+        historical_inputs = torch.stack(historical_inputs)
+        historical_targets = torch.stack(historical_targets).squeeze(-1)
+
+        return (
+            x_current.to(self.config.device),
+            historical_inputs.to(self.config.device),
+            y_target.to(self.config.device),
+            historical_targets.to(self.config.device),
+            torch.tensor(location_id, dtype=torch.long).to(self.config.device)
+        )
