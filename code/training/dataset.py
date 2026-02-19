@@ -22,8 +22,8 @@ class TEMTemporalDataset(Dataset):
         self.year_to_idx = {year: i for i, year in enumerate(range(1979, 1979 + config.max_num_years))}
         if config.data_type == "seq":
             if config.data_source == "full":
-                self.input_files = [f"../../data_processed/TEM/full/temporal/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/full/temporal/output_{year}.npy" for year in self.years]
+                self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
+                self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
             elif config.data_source == "seq":
                 self.input_files = [f"../../data_processed/TEM/seq/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/seq/output_{year}.npy" for year in self.years]
@@ -548,3 +548,61 @@ class ChamberHierarchicalDataset(Dataset):
             historical_targets.to(self.config.device),
             torch.tensor(location_id, dtype=torch.long).to(self.config.device)
         )
+    
+
+
+class ChamberInterpolationDataset(Dataset):
+    # processing_method: 'copy' or 'interpolate', copy is fill 10th dim with the centric simulated data, interpolate tries to fill the 10th dim with model
+    def __init__(self, config, mode='train', processing_method='copy'):
+        self.config = config
+        self.mode = mode
+        self.processing_method = processing_method
+        
+        data_dir = '../../data_processed/chamber/interpolation/'
+        
+        if mode == 'train':
+            self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
+            self.y_data = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
+        elif mode == 'test':
+            self.x_data = torch.tensor(np.load(f'{data_dir}test_data_x.npy'), dtype=torch.float32)
+            self.y_data = torch.tensor(np.load(f'{data_dir}test_data_y.npy'), dtype=torch.float32)
+        self.mean_vals = None
+        self.std_vals = None
+
+        sim_data = self.x_data[:, :9, :, :].numpy()
+
+        if mode == 'train':
+            sliced_data = self.x_data[:, :9, :, :].numpy()
+            self.mean_vals = np.nanmean(sliced_data, axis=(0, 1, 2))
+            self.std_vals = np.nanstd(sliced_data, axis=(0, 1, 2))
+            print("mean vals:", self.mean_vals)
+            print("std vals:", self.std_vals)
+            # exit()
+        
+        print(f"Loaded interpolation {mode} dataset with {len(self.x_data)} samples.")
+
+    def __len__(self):
+        return len(self.y_data)
+
+    def __getitem__(self, idx):
+        x_raw = self.x_data[idx]
+        y_raw = self.y_data[idx]
+        
+        if self.processing_method == 'copy':
+            x_raw[9] = x_raw[4] # Fill the 10th dim with the centric simulated data
+            x_raw = x_raw[9] # only use the 10th dim, shape (1, 12, 16)
+            # print(x_raw.shape)
+            # print(y_raw.shape)
+            # exit()
+        elif self.processing_method == 'interpolate':
+            pass # interpolation, all data are used in model 
+        
+        x_normalized = (x_raw - self.mean_vals) / self.std_vals
+        y_normalized = y_raw
+        # x_normalized = x_raw
+        # y_normalized = y_raw
+        
+        x_tensor = x_normalized.clone().detach().requires_grad_(True)
+        y_tensor = y_normalized.clone().detach().requires_grad_(True)
+        
+        return x_tensor.to(self.config.device), y_tensor.to(self.config.device)

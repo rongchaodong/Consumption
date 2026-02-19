@@ -2,345 +2,413 @@ import torch
 import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
-from torch.utils.data import DataLoader, Dataset
-from lstm import LSTM
+from torch.utils.data import DataLoader
+from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
+from dataset import FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset
+from learnable_hierarchical import LearnableHierarchicalWrapper
+import geopandas as gpd
+
 import argparse
 import math 
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.exceptions import UndefinedMetricWarning
+import warnings
+warnings.filterwarnings("ignore", category=UndefinedMetricWarning)
 
 parser = argparse.ArgumentParser(description="draw prediction for models")
 parser.add_argument("--simulated", action="store_true", help="training simulated data or observed data")
 parser.add_argument("--model", type=str, help="Model selection")
-parser.add_argument("--dataset", type=str, default="TEM", help="Dataset selection: TEM, MeMo")
-parser.add_argument("--data_type", type=str, default="seq", help="Model selection: random, or seq")
-parser.add_argument("--context", type=int, default=4, help="Length of context year as prior knowledge used in hierarchical model")
-parser.add_argument("--index", type=int, help="print which site")
+# parser.add_argument("--index", type=int, help="print which site")
+parser.add_argument("--dataset", type=str, default="fluxnet", help="Dataset selection: fluxnet, chamber")
 args = parser.parse_args()
 
 from config import Config
 config = Config()
 
-class Dataset(Dataset):
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-
-    def __len__(self):
-        return len(self.y)
-
-    def __getitem__(self, idx):
-        return self.x[idx], self.y[idx]
-
-class TemporalDataset(Dataset):
-    def __init__(self, years, data_source: str, train: bool = True):
-        self.years = years
-        self.year_to_idx = {year: i for i, year in enumerate(range(1979, 1979 + config.max_num_years))}
-        if args.data_type == "seq":
-            if data_source == "full":
-                self.input_files = [f"../../data_processed/TEM/full/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/TEM/full/temporal/output_{year}.npy" for year in years]
-            elif data_source == "seq":
-                self.input_files = [f"../../data_processed/TEM/seq/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/TEM/seq/output_{year}.npy" for year in years]
-            elif data_source == "sparse":
-                self.input_files = [f"../../data_processed/TEM/sparse/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/TEM/sparse/temporal/output_{year}.npy" for year in years]
-            elif data_source == "1percent":
-                self.input_files = [f"../../data_processed/TEM/1percent/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/TEM/1percent/temporal/output_{year}.npy" for year in years]
-        elif args.data_type == "random":
-            self.input_files = [f"../../data_processed/TEM/temporal/input_{year}.npy" for year in years]
-            self.output_files = [f"../../data_processed/TEM/temporal/output_{year}.npy" for year in years]
-        self.data_lengths = [np.load(f, mmap_mode='r').shape[0] for f in self.input_files] 
-        self.cumsum_lengths = np.cumsum([0] + self.data_lengths)  
-        self.mean_vals = None
-        self.std_vals = None
-
-        if train:
-            x_train = []
-            for i in range(len(self.input_files)):
-                data = np.load(self.input_files[i], mmap_mode='r')
-                x_train.append(data)
-            x_train = np.concatenate(x_train, axis=0)
-            
-            self.mean_vals = np.mean(x_train, axis=(0, 1))
-            self.std_vals = np.std(x_train, axis=(0, 1))
-            print("mean vals:", self.mean_vals)
-            print("std vals:", self.std_vals)
-
-    def __len__(self):
-        return self.cumsum_lengths[-1]  
-
-    def __getitem__(self, idx):
-        year_idx = np.searchsorted(self.cumsum_lengths, idx, side="right") - 1
-        file_idx = idx - self.cumsum_lengths[year_idx]
-
-        # actual_year = self.years[year_idx]
-        # global_year_idx = self.year_to_idx[actual_year]
-
-        input_data = (np.load(self.input_files[year_idx], mmap_mode='r')[file_idx] - self.mean_vals) / self.std_vals 
-        output_data = np.load(self.output_files[year_idx], mmap_mode='r')[file_idx]
-
-        return torch.tensor(input_data, dtype=torch.float32).to(config.device), torch.tensor(output_data, dtype=torch.float32).to(config.device)
-
-class MeMoTemporalDataset(Dataset):
-    def __init__(self, years, data_source: str, train: bool = True):
-        self.years = years
-        self.year_to_idx = {year: i for i, year in enumerate(range(1990, 2010))}
-        if args.data_type == "seq":
-            if data_source == "full":
-                self.input_files = [f"../../data_processed/MeMo/full/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/MeMo/full/temporal/output_{year}.npy" for year in years]
-            elif data_source == "seq":
-                self.input_files = [f"../../data_processed/MeMo/seq/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/MeMo/seq/output_{year}.npy" for year in years]
-            elif data_source == "sparse":
-                self.input_files = [f"../../data_processed/MeMo/sparse/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/MeMo/sparse/temporal/output_{year}.npy" for year in years]
-            elif data_source == "1percent":
-                self.input_files = [f"../../data_processed/MeMo/1percent/temporal/input_{year}.npy" for year in years]
-                self.output_files = [f"../../data_processed/MeMo/1percent/temporal/output_{year}.npy" for year in years]
-        elif args.data_type == "random":
-            self.input_files = [f"../../data_processed/MeMo/temporal/input_{year}.npy" for year in years]
-            self.output_files = [f"../../data_processed/MeMo/temporal/output_{year}.npy" for year in years]
-        self.data_lengths = [np.load(f, mmap_mode='r').shape[0] for f in self.input_files] 
-        self.cumsum_lengths = np.cumsum([0] + self.data_lengths)  
-        self.mean_vals = None
-        self.std_vals = None
-
-        if train:
-            x_train = []
-            for i in range(len(self.input_files)):
-                data = np.load(self.input_files[i], mmap_mode='r')
-                x_train.append(data)
-            x_train = np.concatenate(x_train, axis=0)
-            
-            self.mean_vals = np.mean(x_train, axis=(0, 1))
-            self.std_vals = np.std(x_train, axis=(0, 1))
-            print("mean vals:", self.mean_vals)
-            print("std vals:", self.std_vals)
-
-    def __len__(self):
-        return self.cumsum_lengths[-1]  
-
-    def __getitem__(self, idx):
-        year_idx = np.searchsorted(self.cumsum_lengths, idx, side="right") - 1
-        file_idx = idx - self.cumsum_lengths[year_idx]
-
-        # actual_year = self.years[year_idx]
-        # global_year_idx = self.year_to_idx[actual_year]
-
-        input_data = (np.load(self.input_files[year_idx], mmap_mode='r')[file_idx] - self.mean_vals) / self.std_vals 
-        output_data = np.load(self.output_files[year_idx], mmap_mode='r')[file_idx]
-
-        return torch.tensor(input_data, dtype=torch.float32).to(config.device), torch.tensor(output_data, dtype=torch.float32).to(config.device)
-
-def yearly_draw(model_str: str, simulated: bool, year: int = 4, index: int = 0):
-    if model_str == "lstm":
-        model = LSTM(config).to(config.device)
-        model.load_state_dict(torch.load(path, weights_only=True))
-
-    try:
-        if simulated:
-             if model_str == "hierarchical":
-                path = f'../model_save/{model_str}/base_model-TEM-MDM-seq-{year}.pth'
-             elif model_str == "mul-emb":
-                path = f'../model_save/{model_str}/base-{year}.pth'
-             elif model_str == "learnable_hidden_lstm":
-                path = f'../model_save/{model_str}/base_lstm.pth'
-             else:
-                path = f'../model_save/{model_str}/memo_base.pth'
-        else:
-            if model_str == "hierarchical":
-                path = f'../model_save/{model_str}/base_obs-{year}.pth'
-            elif model_str == "mul-emb":
-                path = f'../model_save/{model_str}/base_obs-{year}.pth'
-            elif model_str == "learnable_hidden_lstm":
-                path = f'../model_save/{model_str}/base_obs_lstm.pth' 
-            elif model_str == "learnable_hidden_fluxnet":
-                path = f'../model_save/hierarchical/base_obs_norm.pth'
-            else:
-                path = f'../model_save/hierarchical/base_obs.pth'
+plt.rcParams['font.family'] = 'serif'
+plt.rcParams['font.serif'] = ['Times New Roman']
 
 
-        # model.load_state_dict(torch.load(path, weights_only=True))
-    except FileNotFoundError:
-        print(path)
-        print(f"cannot find {path} the model!")
-        exit()
-
+def compare_models_draw(simulated: bool, index: int = 0):
+    # Prepare datasets
     if simulated:
-        if args.dataset == 'TEM':
-            if model_str == "hierarchical":
-                from learnable_hierarchical import LearnableHierarchicalWrapper, HierarchicalTemporalDataset, MemoTemporalDataset
-                test_years = range(1999, 2019)
-                test_dataset = HierarchicalTemporalDataset(
-                    target_years=test_years,
-                    config=config,
-                    all_available_years_range=range(1979, 2019),
-                    data_source="seq",
-                    train=False
-                )
-                train_dataset = HierarchicalTemporalDataset(
-                    target_years=range(1979 + year, 1999),
-                    config=config,
-                    all_available_years_range=range(1979, 2019),
-                    data_source="seq",
-                    train=True
-                )
-                model = LearnableHierarchicalWrapper(
-                        input_dim=config.input_size,  # 17 features
-                        annual_hidden_dim=32,
-                        daily_hidden_dim=32,
-                        output_dim=config.output_size,
-                        inner_loss_weight=1.0,
-                        enable_contrastive=True,
-                        dataset=train_dataset
-                    ).to(config.device)
-                model.load_state_dict(torch.load(path, weights_only=True))
-            else:
-                test_years = range(1999, 2019)
-                train_dataset = TemporalDataset(range(1979, 1999), "seq", train=True)
-                test_dataset = TemporalDataset(test_years, "seq", train=False)
-        else:
-            test_years = range(2000, 2010)
-            train_dataset = MeMoTemporalDataset(range(1990, 2000), "seq", train=True)
-            test_dataset = MeMoTemporalDataset(test_years, "seq", train=False)
+        pass
+    else:
+        if args.dataset == "fluxnet":
+            test_dataset = FluxnetBaselineDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            
+            train_dataset = FluxnetHierarchicalDataset(config, mode='train')
+            test_dataset_chamnet = FluxnetHierarchicalDataset(config, mode='test')
+            test_dataloader_chamnet = DataLoader(test_dataset_chamnet, batch_size=1, shuffle=False)
+        elif args.dataset == "chamber":
+            test_dataset = ChamberBaselineDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            
+            train_dataset = ChamberHierarchicalDataset(config, mode='train')
+            test_dataset_chamnet = ChamberHierarchicalDataset(config, mode='test')
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
-        test_dataloader = DataLoader(test_dataset, batch_size=128, shuffle=False)
+        test_dataset_chamnet.mean_vals = train_dataset.mean_vals
+        test_dataset_chamnet.std_vals = train_dataset.std_vals
+        test_dataloader_chamnet = DataLoader(test_dataset_chamnet, batch_size=1, shuffle=False)
+
+    # best 5 models
+    if simulated:
+        model_configs = [
+            ("lstm", "LSTM", LSTM(config)),
+            ("transformer", "Transformer", Transformer(config)),
+            ("chamnet", "CHAM-net", LearnableHierarchicalWrapper(
+            input_dim=config.input_size,  
+            annual_hidden_dim=16,
+            daily_hidden_dim=8,
+            output_dim=config.output_size,
+            inner_loss_weight=1.0,
+            enable_contrastive=False,
+            dataset=test_dataset_chamnet))
+        ]
     else:
-        # test_x = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/test_data_x.npy'), dtype=torch.float32)
-        # test_y = torch.tensor(np.load('../../processed_data/FLUXNET-CH4/temporal/test_data_y.npy'), dtype=torch.float32)
-        # mean = torch.tensor(np.load('../../data/TEM-MDM/mean_vals.npy'))
-        # std = torch.tensor(np.load('../../data/TEM-MDM/std_vals.npy'))
-        # test_x = (test_x - mean) / std
-        # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        # test_dataset = Dataset(test_x.to(device), test_y.to(device))
-        # test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
-        if model_str == "learnable_hidden_fluxnet":
-            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
-        # else:
-        #     from train_learnable_hierarchical_fluxnet import FluxnetBaselineDataset
-        #     test_dataset = FluxnetBaselineDataset(config, mode='test')
-        #     test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+        model_configs = [
+            ("lstm", "LSTM", LSTM(config)),
+            ("transformer", "Transformer", Transformer(config)),
+            ("chamnet", "CHAM-net", LearnableHierarchicalWrapper(
+            input_dim=config.input_size,  
+            annual_hidden_dim=16,
+            daily_hidden_dim=8,
+            output_dim=config.output_size,
+            inner_loss_weight=1.0,
+            enable_contrastive=False,
+            dataset=test_dataset_chamnet))
+        ]
+    all_model_configs = [
+        ("lstm", "LSTM", LSTM(config)),
+        ("pslstm", "P-sLSTM", P_sLSTM(config)),
+        ("transformer", "Transformer", Transformer(config)),
+        ("itransformer", "iTransformer", iTransformer(config)),
+        ("pyraformer", "Pyraformer", Pyraformer(config)),
+        ("tsmixer", "TSMixer", TSMixer(config)),
+        ("timemixer", "TimeMixer", TimeMixer(config)),
+        ("patchtst", "PatchTST", PatchTST(config)),
+        ("duet", "DUET", DUET(config)),
+        ("chamnet", "CHAM-net", LearnableHierarchicalWrapper(
+            input_dim=config.input_size,  
+            annual_hidden_dim=16,
+            daily_hidden_dim=8,
+            output_dim=config.output_size,
+            inner_loss_weight=1.0,
+            enable_contrastive=False,
+            dataset=test_dataset_chamnet))
+    ]
+
+    
+    # Collect predictions for all models
+    all_model_predictions = []
+    ground_truth = None
+    
+    R2_list = []
+    nrmse_list = []
+    for model_key, model_name, model in model_configs:
+        model = model.to(config.device)
+        
+        # Load model weights
+        try:
+            if simulated:
+                pass
+            else:
+                if model_key == "chamnet":
+                    path = f'../model_save/learnable_hierarchical/base_{args.dataset}.pth'
+                else:
+                    path = f'../model_save/{model_key}/{args.dataset}_base_obs.pth'
+            
+            model.load_state_dict(torch.load(path, weights_only=True))
+            print(f"Loaded model: {model_name} from {path}")
+        except FileNotFoundError:
+            print(f"Warning: Could not find {path}, skipping {model_name}")
+            all_model_predictions.append((model_name, None))
+            continue
+        
+        # Run inference
+        model.eval()
+        predictions_list = []
+        targets_list = []
+        
+        with torch.no_grad():
+            if simulated:
+                pass
+            else:
+                if model_key == "chamnet":
+                    for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader_chamnet:
+                        predictions, _, _, _ = model(
+                            batch_x_current, 
+                            batch_historical_inputs, 
+                            batch_file_idx,
+                            batch_historical_targets
+                        )
+                        predictions_list.append(predictions.cpu().numpy().reshape(-1))
+                        targets_list.append(batch_y.cpu().numpy().reshape(-1))
+                else:
+                    for batch_x, batch_y in test_dataloader:
+                        _, prediction = model(batch_x)
+                        predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                        targets_list.append(batch_y.cpu().numpy().reshape(-1))
+                
+                predictions = predictions_list[index]
+                targets = targets_list[index]
+                mask = ~np.isnan(targets)
+                if np.sum(mask) == 0:
+                    print(f"Warning: No valid targets for {model_name} at index {index}, skipping metrics calculation.")
+                    all_model_predictions.append((model_name, predictions))
+                    return
+                R2 = r2_score(targets[mask], predictions[mask])
+                nrmse = np.sqrt(mean_squared_error(targets[mask], predictions[mask])) / (np.max(targets[mask]) - np.min(targets[mask]))
+                R2_list.append(R2)
+                nrmse_list.append(nrmse)
+        
+        all_model_predictions.append((model_name, predictions))
+        
+        if ground_truth is None:
+            ground_truth = targets
+    
+    if not simulated:
+        print("R2 scores for models:", R2_list)
+        print("NRMSE scores for models:", nrmse_list)
+    # Create comparison plot
+    plt.figure(figsize=(12, 6))
+    
+    # Plot ground truth
+    if ground_truth is not None:
+        if simulated:
+            plt.plot(ground_truth[index], label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
+        else:
+            nan_counter = np.isnan(ground_truth).sum()
+            print(f"Index {index} has {nan_counter} NaN values in ground truth.")
+
+            if nan_counter <= 6:
+                plt.plot(ground_truth, label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
+            else:
+                print(f"Skipping plot for index {index} due to insufficient valid data points ({nan_counter} NaNs).")
+                return
+    
+    # Plot predictions from all models
+    if simulated:
+        colors = ['green', 'purple', 'red']
+    else:
+        colors = ['green', 'purple', 'red']
+    all_colors = [
+        'green',         # 1. - LSTM
+        'orange',        # 2. - Ps-LSTM
+        'purple',        # 3. - transformer
+        'brown',         # 4. - iTransformer
+        'pink',          # 5. - Pyraformer
+        'gray',          # 6. - TSMixer
+        'olive',         # 7. - TimeMixer
+        'cyan',          # 8. - PatchTST
+        'gold',          # 9. - DUET
+        'red'            # 10. - CHAM-net
+        ]
+    for i, (model_name, predictions) in enumerate(all_model_predictions):
+        if predictions is not None:
+            if simulated:
+                if model_name == "CHAM-net":
+                    plt.plot(predictions[index], label=model_name, linewidth=3, color=colors[i], alpha=0.8)
+                else:
+                    plt.plot(predictions[index], label=model_name, linewidth=2, color=colors[i], alpha=0.8)
+            else:
+                if model_name == "CHAM-net":
+                    plt.plot(predictions, label=model_name, linewidth=3, color=colors[i], alpha=0.8)
+                else:
+                    plt.plot(predictions, label=model_name, linewidth=2, color=colors[i], alpha=0.8)
+    
+    # Add title based on dataset type
+    if simulated:
+        plt.title(f'TEM dataset', fontsize=18, fontweight='bold')
+    else:
+        site, year = test_dataset.samples[index]
+        plt.title(f'site: {site} ({year})', fontsize=14, fontweight='bold')
+    
+    plt.xlabel('Month of Year', fontsize=26, fontweight='bold')
+    plt.ylabel('Methane Consumption', fontsize=26, fontweight='bold')
+    plt.legend(loc='best', fontsize=22)
+    plt.xticks(fontsize=24, ticks=range(12), labels=range(1, 13))
+    plt.yticks(fontsize=24)
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    
+    # Save figure
+    if simulated:
+        plt.savefig(f'figure/TEM_{index}.pdf', dpi=300)
+        print(f"Saved: figure/TEM_{index}.pdf")
+    else:
+        plt.savefig(f'figure/{args.dataset}_{index}.pdf', dpi=300)
+        print(f"Saved: figure/{args.dataset}_{index}.pdf")
+    
+    plt.close()
+
+
+def draw_all_chamber_plots():
+    path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
+    model = LSTM(config).to(config.device)
+    model.load_state_dict(torch.load(path, weights_only=True))
+    test_dataset = ChamberBaselineDataset(config, mode='test')
+    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+    
+    train_dataset = ChamberBaselineDataset(config, mode='train')
+    train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+    test_dataset.mean_vals = train_dataset.mean_vals
+    test_dataset.std_vals = train_dataset.std_vals
+
+    all_samples_info = []
+    for sample in train_dataset.samples:
+        all_samples_info.append({'site': sample[0], 'year': sample[1], 'mode': 'train'})
+    for sample in test_dataset.samples:
+        all_samples_info.append({'site': sample[0], 'year': sample[1], 'mode': 'test'})
 
     model.eval()
-    all_predictions = []
-    all_targets = []
-    with torch.no_grad():
-        if simulated:
-            if model_str == "hierarchical" or model_str == "mul-emb":
-                for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
-                    prediction, _, _, _ = model(
-                        batch_x_current, 
-                        batch_historical_inputs, 
-                        batch_file_idx,
-                        batch_historical_targets
-                    )
-                    break
-            elif model_str == "learnable_hidden_lstm":
-                for batch_X, historical_X, batch_y, historical_y in test_dataloader:
-                    if torch.isnan(batch_X).any():
-                        continue
-                    prediction, _, _  = model(batch_X, historical_X, historical_y)
-                    break
-            else:
-                for batch_X, batch_y in test_dataloader:
-                    _, prediction = model(batch_X)
-                    print("shape", prediction.shape, batch_y.shape)
-                    break
-            all_targets = batch_y.cpu()
-            all_predictions = prediction.cpu()
-        else:
-            # for batch_X, batch_y in test_dataloader:
-            #     _, prediction = model(batch_X)
-            #     all_predictions.append(prediction.cpu().numpy().reshape(-1))
-            #     all_targets.append(batch_y.cpu().numpy().reshape(-1))
-            if model_str == "lstm":
-                for batch_x, batch_y in test_dataloader:
-                    _, predictions = model(batch_x)
-                    all_predictions.append(predictions.cpu().numpy().reshape(-1))
-                    all_targets.append(batch_y.cpu().numpy().reshape(-1))
-            else:
-                for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
-                    predictions, _, _, _ = model(
-                        batch_x_current, 
-                        batch_historical_inputs, 
-                        batch_file_idx,
-                        batch_historical_targets
-                    )
-                    # predictions = predictions * train_dataset.y_std + train_dataset.y_mean
-                    predictions_log = predictions.cpu().numpy() * train_dataset.y_std + train_dataset.y_mean
-                    predictions = np.sign(predictions_log) * (np.exp(np.abs(predictions_log)) - 1)
-                    all_predictions.append(predictions.reshape(-1))
-                    all_targets.append(batch_y.cpu().numpy().reshape(-1))
-
-    if simulated:
-        num_indices = 9
-        cols = 3  
-        rows = math.ceil(num_indices / cols) 
-        
-        fig, axes = plt.subplots(rows, cols, figsize=(cols * 7, rows * 4), squeeze=False)
-        axes = axes.flatten() 
-
-        for i in range(num_indices):
-            ax = axes[i] 
-            ax.plot(all_targets[i + index], label='Ground Truth')
-            ax.plot(all_predictions[i + index], label='Prediction')
-            ax.set_title(f'{args.dataset} - Index {i + index}')
-            ax.set_xlabel('Month of Year')
-            ax.set_ylabel('Value')
-            ax.legend()
-            ax.grid(True)
-        # plt.figure(figsize=(12, 4))
-        # plt.plot(all_targets[index], label='Ground Truth')
-        # plt.plot(all_predictions[index], label='Prediction')
-        # plt.xlabel('Day of Year')
-        # plt.ylabel('Value')
-        # plt.legend()
-        # plt.grid(True)
-        # plt.tight_layout()
+    predictions_list = []
+    targets_list = []
     
-        for j in range(num_indices, len(axes)):
-            axes[j].axis('off')
+    with torch.no_grad():
+        for batch_x, batch_y in train_dataloader:
+            _, prediction = model(batch_x)
+            predictions_list.append(prediction.cpu().numpy().reshape(-1))
+            targets_list.append(batch_y.cpu().numpy().reshape(-1))
 
-        plt.tight_layout() 
+        for batch_x, batch_y in test_dataloader:
+            _, prediction = model(batch_x)
+            predictions_list.append(prediction.cpu().numpy().reshape(-1))
+            targets_list.append(batch_y.cpu().numpy().reshape(-1))
+    
+    print(f"Total samples: {len(predictions_list)}")
+    
+    for index in range(len(predictions_list)):
+        predictions = predictions_list[index]
+        targets = targets_list[index]
 
-        plt.savefig(f'figure/{args.dataset}_{model_str}-{index}.png')
-    else:
-        num_indices = len(all_predictions)
+        info = all_samples_info[index]
+        site = info['site']
+        year = info['year']
+        mode = info['mode'] # train or test
+
+        mask = ~np.isnan(targets)
+        if np.sum(mask) == 0:
+            print(f"Warning: No valid ground truth at index {index}, skipping metrics calculation.")
+            continue
+        R2 = r2_score(targets[mask], predictions[mask])
+        nrmse = np.sqrt(mean_squared_error(targets[mask], predictions[mask])) / np.mean(targets[mask])
         
-        print(f"Total number of observed indices: {num_indices}") 
-
-        if num_indices == 0:
-            print("No predictions to plot.")
-            return
-
-        cols = 3  
-        rows = math.ceil(num_indices / cols) 
+        # Create comparison plot
+        plt.figure(figsize=(12, 6))
         
-        fig, axes = plt.subplots(rows, cols, figsize=(cols * 7, rows * 4), squeeze=False)
-        axes = axes.flatten() 
+        # Plot ground truth
+        nan_counter = np.isnan(targets).sum()
+        # print(f"Index {index} has {nan_counter} NaN values in ground truth.")
 
-
-        for i in range(num_indices):
-            site, year = test_dataset.samples[i]
-            ax = axes[i] 
-            ax.plot(all_targets[i], label='Ground Truth')
-            ax.plot(all_predictions[i], label='Prediction')
-            ax.set_title(f'Observed Data - {site} ({year})')
-            ax.set_xlabel('Day of Year')
-            ax.set_ylabel('Value')
-            ax.legend()
-            ax.grid(True)
+        plt.plot(targets, label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
         
+        
+        if predictions is not None:
+            plt.plot(predictions, label='lstm', linewidth=3, color='green', alpha=0.8)
+        
+        # Add title based on dataset type
+        plt.title(f'site: {site} ({year}), nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=14, fontweight='bold')
+        
+        plt.xlabel('Month of Year', fontsize=26, fontweight='bold')
+        plt.ylabel('Methane Consumption', fontsize=26, fontweight='bold')
+        plt.legend(loc='best', fontsize=18)
+        plt.xticks(fontsize=24, ticks=range(12), labels=range(1, 13))
+        plt.yticks(fontsize=24)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        
+        # Save figure
+        plt.savefig(f'figure/consumption_only/{args.dataset}_{index}_{site}_{year}.pdf', dpi=300)
+        print(f"Saved: figure/consumption_only/{args.dataset}_{index}_{site}_{year}.pdf")
+        
+        plt.close()
 
-        for j in range(num_indices, len(axes)):
-            axes[j].axis('off')
-
-        plt.tight_layout() 
-
-        plt.savefig(f'figure/pred_obs_norm.png')
 
 
-yearly_draw("hierarchical", True, 6, 9)
+def draw_summary_and_map():
+    path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
+    model = LSTM(config).to(config.device)
+    model.load_state_dict(torch.load(path, weights_only=True))
+    
+    test_dataset = ChamberBaselineDataset(config, mode='test')
+    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+    
+    train_dataset = ChamberBaselineDataset(config, mode='train')
+    train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+    
+    test_dataset.mean_vals = train_dataset.mean_vals
+    test_dataset.std_vals = train_dataset.std_vals
+
+    scatter_data = {'r2': [], 'nrmse': [], 'type': []}
+    
+    # site_map_data = { 'Site_Name': {'r2_list': [], 'lat': x, 'lon': y} }
+    site_map_data = {} 
+
+    def collect_metrics(dataloader, dataset, mode):
+        model.eval()
+        with torch.no_grad():
+            for i, (batch_x, batch_y) in enumerate(dataloader):
+                site_name, year = dataset.samples[i]
+                
+                lat = site_name.split('_')[0]
+                lon = site_name.split('_')[1]
+
+                _, prediction = model(batch_x)
+                pred = prediction.cpu().numpy().reshape(-1)
+                target = batch_y.cpu().numpy().reshape(-1)
+
+                mask = ~np.isnan(target)
+                if np.sum(mask) == 0:
+                    continue
+
+                r2 = r2_score(target[mask], pred[mask])
+                if r2 < -10000:
+                    print(target[mask], pred[mask])
+                rmse = np.sqrt(mean_squared_error(target[mask], pred[mask]))
+                # nrmse = rmse / np.mean(target[mask])
+                nrmse = rmse / (np.max(target[mask]) - np.min(target[mask])) if (np.max(target[mask]) - np.min(target[mask])) != 0 else 0
+
+                scatter_data['r2'].append(r2)
+                scatter_data['nrmse'].append(nrmse)
+                scatter_data['type'].append(mode)
+                if r2 < -100:
+                    print('r2 less than 100 sites:', site_name, year, r2)
+
+                if site_name not in site_map_data:
+                    site_map_data[site_name] = {'r2_list': [], 'lat': lat, 'lon': lon}
+                
+                site_map_data[site_name]['r2_list'].append(r2)
+
+    collect_metrics(train_dataloader, train_dataset, 'train')
+    collect_metrics(test_dataloader, test_dataset, 'test')
+
+    plt.figure(figsize=(10, 8))
+    
+    train_idx = [i for i, t in enumerate(scatter_data['type']) if t == 'train']
+    test_idx = [i for i, t in enumerate(scatter_data['type']) if t == 'test']
+    
+    all_r2 = np.array(scatter_data['r2'])
+    all_nrmse = np.array(scatter_data['nrmse'])
+    
+    plt.scatter(all_r2[train_idx], all_nrmse[train_idx], alpha=0.3, c='blue', label='Train')
+    plt.scatter(all_r2[test_idx], all_nrmse[test_idx], alpha=0.8, c='red', marker='^', label='Test')
+    
+    plt.title(f'Overall Performance: R2 vs NRMSE', fontsize=16)
+    plt.xlabel('R2 Score', fontsize=14)
+    plt.ylabel('NRMSE', fontsize=14)
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.savefig(f'figure/{args.dataset}_consumption_only_scatter_all_samples.pdf', dpi=300)
+    plt.close()
+
+
+
+def main():
+    if args.dataset == "chamber":
+        # draw_all_chamber_plots()
+        draw_summary_and_map()
+
+main()
