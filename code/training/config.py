@@ -1,14 +1,18 @@
 import torch
 
 class Config:
-    def __init__(self, batch_size=128, enc_in=17, n_hidden=32):
+    def __init__(self, batch_size=128, enc_in=19, n_hidden=32, interpolation=False):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.batch_size = batch_size
-        self.enc_in = enc_in
+        self.interpolation = interpolation
+        if self.interpolation:
+            self.enc_in = 21  # 19 original features + 2 for lat and lon
+        else:
+            self.enc_in = enc_in
         self.hidden_size = n_hidden
         self.batch_first = True 
         self.num_layers = 3
-        self.input_size = 17
+        self.input_size = self.enc_in
         self.output_size = 1
         self.seq_len = 12
         self.initial_forget_bias = 0

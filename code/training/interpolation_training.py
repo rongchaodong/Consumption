@@ -13,7 +13,7 @@ from dataset import ChamberInterpolationDataset
 from interpolation import Interpolation
 
 
-config = Config()
+config = Config(interpolation=True)
 criterion = nn.MSELoss()
 
 parser = argparse.ArgumentParser(description="training base model for methane dataset")
@@ -21,7 +21,7 @@ parser.add_argument("--dataset", type=str, help="Dataset selection: FLUXNET or c
 parser.add_argument("--model", type=str, help="Model selection")
 parser.add_argument("--interpolate", type=str, default="interpolate", help="Model selection: interpolate, or copy")
 parser.add_argument("--epoch", type=int, default=1000, help="Training epoches")
-parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
+parser.add_argument("--lr", type=float, default=0.005, help="Learning rate")
 args = parser.parse_args()
 
 
@@ -114,8 +114,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
                 final_input, prediction = model(batch_X)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))
-                print("trained input:", final_input[0])
-                print("original center input:", batch_X[0, 4,:, :])
+                # print("trained input:", final_input[0])
+                # print("original center input:", batch_X[0, 4,:, :])
 
         all_predictions = np.concatenate(all_predictions, axis=0)
         all_targets = np.concatenate(all_targets, axis=0)
@@ -155,19 +155,19 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
 def main():
     if args.dataset == "FLUXNET":
         train_dataset = FluxnetBaselineDataset(config, mode='train')
-        train_dataloader = DataLoader(train_dataset, batch_size=2, shuffle=True)
+        train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
         test_dataset = FluxnetBaselineDataset(config, mode='test')
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
-        test_dataloader = DataLoader(test_dataset, batch_size=2, shuffle=False)
+        test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
         best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
     elif args.dataset == "chamber":
         train_dataset = ChamberInterpolationDataset(config, mode='train', processing_method=args.interpolate)
-        train_dataloader = DataLoader(train_dataset, batch_size=2, shuffle=True)
+        train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
         test_dataset = ChamberInterpolationDataset(config, mode='test', processing_method=args.interpolate)
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
-        test_dataloader = DataLoader(test_dataset, batch_size=2, shuffle=False)
+        test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
         best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
 if __name__ == "__main__":
     main()

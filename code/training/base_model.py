@@ -159,10 +159,10 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
 def main():
     if args.simulated:
         if args.dataset == "TEM":
-            train_years = range(1979, 1999)
+            train_years = range(1979, 2001)
             train_dataset = TEMTemporalDataset(config, train_years, train=True)
             train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True)
-            test_years = range(1999, 2019)
+            test_years = range(2001, 2021)
             test_dataset = TEMTemporalDataset(config, test_years, train=False)
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals

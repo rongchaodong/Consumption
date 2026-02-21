@@ -25,8 +25,8 @@ class TEMTemporalDataset(Dataset):
                 self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
             elif config.data_source == "seq":
-                self.input_files = [f"../../data_processed/TEM/seq/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/seq/output_{year}.npy" for year in self.years]
+                self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
+                self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
             elif config.data_source == "sparse":
                 self.input_files = [f"../../data_processed/TEM/sparse/temporal/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/sparse/temporal/output_{year}.npy" for year in self.years]
