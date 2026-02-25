@@ -25,8 +25,8 @@ class TEMTemporalDataset(Dataset):
                 self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
             elif config.data_source == "seq":
-                self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
+                self.input_files = [f"../../data_processed/TEM/seq/input_{year}.npy" for year in self.years]
+                self.output_files = [f"../../data_processed/TEM/seq/output_{year}.npy" for year in self.years]
             elif config.data_source == "sparse":
                 self.input_files = [f"../../data_processed/TEM/sparse/temporal/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/sparse/temporal/output_{year}.npy" for year in self.years]
@@ -36,7 +36,11 @@ class TEMTemporalDataset(Dataset):
         elif config.data_type == "random":
             self.input_files = [f"../../data_processed/TEM/temporal/input_{year}.npy" for year in self.years]
             self.output_files = [f"../../data_processed/TEM/temporal/output_{year}.npy" for year in self.years]
-        self.data_lengths = [np.load(f, mmap_mode='r').shape[0] for f in self.input_files] 
+        
+        self.inputs_mmap = [np.load(f, mmap_mode='r') for f in self.input_files]
+        self.outputs_mmap = [np.load(f, mmap_mode='r') for f in self.output_files]
+        
+        self.data_lengths = [mmap.shape[0] for mmap in self.inputs_mmap] 
         self.cumsum_lengths = np.cumsum([0] + self.data_lengths)  
         self.mean_vals = None
         self.std_vals = None
@@ -63,10 +67,10 @@ class TEMTemporalDataset(Dataset):
         # actual_year = self.years[year_idx]
         # global_year_idx = self.year_to_idx[actual_year]
 
-        input_data = (np.load(self.input_files[year_idx], mmap_mode='r')[file_idx] - self.mean_vals) / self.std_vals 
-        output_data = np.load(self.output_files[year_idx], mmap_mode='r')[file_idx]
+        input_data = (self.inputs_mmap[year_idx][file_idx] - self.mean_vals) / self.std_vals
+        output_data = self.outputs_mmap[year_idx][file_idx]
 
-        return torch.tensor(input_data, dtype=torch.float32).to(self.config.device), torch.tensor(output_data, dtype=torch.float32).to(self.config.device)
+        return torch.tensor(input_data, dtype=torch.float32), torch.tensor(output_data, dtype=torch.float32)
 
 class MeMoTemporalDataset(Dataset):
     def __init__(self, config, years, train: bool = True):
@@ -119,7 +123,7 @@ class MeMoTemporalDataset(Dataset):
         input_data = (np.load(self.input_files[year_idx], mmap_mode='r')[file_idx] - self.mean_vals) / self.std_vals 
         output_data = np.load(self.output_files[year_idx], mmap_mode='r')[file_idx]
 
-        return torch.tensor(input_data, dtype=torch.float32).to(self.config.device), torch.tensor(output_data, dtype=torch.float32).to(self.config.device)
+        return torch.tensor(input_data, dtype=torch.float32), torch.tensor(output_data, dtype=torch.float32)
 
 
 class FluxnetBaselineDataset(Dataset):
@@ -175,7 +179,7 @@ class FluxnetBaselineDataset(Dataset):
         x_tensor = torch.tensor(x_normalized, dtype=torch.float32)
         y_tensor = torch.tensor(y_normalized, dtype=torch.float32)
         
-        return x_tensor.to(self.config.device), y_tensor.to(self.config.device)
+        return x_tensor, y_tensor
     
 class FluxnetHierarchicalDataset(Dataset):
     def __init__(self, config, mode='train'):
@@ -407,7 +411,7 @@ class ChamberBaselineDataset(Dataset):
         x_tensor = torch.tensor(x_normalized, dtype=torch.float32)
         y_tensor = torch.tensor(y_normalized, dtype=torch.float32)
         
-        return x_tensor.to(self.config.device), y_tensor.to(self.config.device)
+        return x_tensor, y_tensor
     
 class ChamberHierarchicalDataset(Dataset):
     def __init__(self, config, mode='train'):
@@ -602,7 +606,7 @@ class ChamberInterpolationDataset(Dataset):
         x_normalized = x_raw
         y_normalized = y_raw
         
-        x_tensor = x_normalized.clone().detach().requires_grad_(True)
-        y_tensor = y_normalized.clone().detach().requires_grad_(True)
+        x_tensor = torch.tensor(x_normalized, dtype=torch.float32)
+        y_tensor = torch.tensor(y_normalized, dtype=torch.float32)
         
-        return x_tensor.to(self.config.device), y_tensor.to(self.config.device)
+        return x_tensor, y_tensor

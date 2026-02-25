@@ -82,6 +82,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         running_loss = 0.0
         model.train()
         for batch_X, batch_y in train_dataloader:
+            batch_X = batch_X.to(config.device)
+            batch_y = batch_y.to(config.device)
             if torch.isnan(batch_X).any():
                 continue
             # print("batch_X shape:", batch_X.shape)
@@ -115,6 +117,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         all_targets = []
         with torch.no_grad():
             for batch_X, batch_y in test_dataloader:
+                batch_X = batch_X.to(config.device)
+                batch_y = batch_y.to(config.device)
                 _, prediction = model(batch_X)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))
@@ -159,24 +163,24 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
 def main():
     if args.simulated:
         if args.dataset == "TEM":
-            train_years = range(1979, 2001)
+            train_years = range(1979, 1999)
             train_dataset = TEMTemporalDataset(config, train_years, train=True)
-            train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True)
-            test_years = range(2001, 2021)
+            train_dataloader = DataLoader(train_dataset, batch_size=512, shuffle=True, num_workers=4, persistent_workers=True)
+            test_years = range(1999, 2019)
             test_dataset = TEMTemporalDataset(config, test_years, train=False)
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals
-            test_dataloader = DataLoader(test_dataset, batch_size=128, shuffle=False)
+            test_dataloader = DataLoader(test_dataset, batch_size=512, shuffle=False, num_workers=4, persistent_workers=True)
             obs_train(args.epoch, train_dataloader, test_dataloader)
         elif args.dataset == "MeMo":
             train_years = range(1990, 2000)
             train_dataset = MeMoTemporalDataset(config, train_years, train=True)
-            train_dataloader = DataLoader(train_dataset, batch_size=128, shuffle=True)
+            train_dataloader = DataLoader(train_dataset, batch_size=512, shuffle=True, num_workers=8)
             test_years = range(2000, 2010)
             test_dataset = MeMoTemporalDataset(config, test_years, train=False)
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals
-            test_dataloader = DataLoader(test_dataset, batch_size=128, shuffle=False)
+            test_dataloader = DataLoader(test_dataset, batch_size=512, shuffle=False, num_workers=8)
             obs_train(args.epoch, train_dataloader, test_dataloader)
     else: # observed data training
         if args.dataset == "FLUXNET":

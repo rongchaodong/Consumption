@@ -69,7 +69,7 @@ class Config:
 
         # --- Hierarchical Model Config ---
         self.max_num_years = 40  
-        self.data_source = 'seq'
+        self.data_source = 'full'
         self.data_type = 'seq'
 
         self.num_context_years = 4
