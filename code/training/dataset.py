@@ -597,10 +597,10 @@ class ChamberInterpolationDataset(Dataset):
         elif self.processing_method == 'interpolate':
             pass # interpolation, all data are used in model 
         
-        x_normalized = (x_raw - self.mean_vals) / self.std_vals
-        y_normalized = y_raw
-        # x_normalized = x_raw
+        # x_normalized = (x_raw - self.mean_vals) / self.std_vals
         # y_normalized = y_raw
+        x_normalized = x_raw
+        y_normalized = y_raw
         
         x_tensor = x_normalized.clone().detach().requires_grad_(True)
         y_tensor = y_normalized.clone().detach().requires_grad_(True)

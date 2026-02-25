@@ -6,7 +6,7 @@ class Config:
         self.batch_size = batch_size
         self.interpolation = interpolation
         if self.interpolation:
-            self.enc_in = 21  # 19 original features + 2 for lat and lon
+            self.enc_in = 22  # 19 original features + 3 for lat, lon, and year
         else:
             self.enc_in = enc_in
         self.hidden_size = n_hidden
