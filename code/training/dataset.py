@@ -573,6 +573,9 @@ class ChamberInterpolationDataset(Dataset):
         self.mean_vals = None
         self.std_vals = None
 
+        self.y_mean = np.nanmean(self.y_data, axis=(0, 1))
+        self.y_std = np.nanstd(self.y_data, axis=(0, 1))
+
         sim_data = self.x_data[:, :9, :, :].numpy()
 
         if mode == 'train':
@@ -581,6 +584,11 @@ class ChamberInterpolationDataset(Dataset):
             self.std_vals = np.nanstd(sliced_data, axis=(0, 1, 2))
             print("mean vals:", self.mean_vals)
             print("std vals:", self.std_vals)
+
+            self.y_mean = np.nanmean(self.y_data, axis=(0, 1))
+            self.y_std = np.nanstd(self.y_data, axis=(0, 1))
+            print("y mean vals:", self.y_mean)
+            print("y std vals:", self.y_std)
             # exit()
         
         print(f"Loaded interpolation {mode} dataset with {len(self.x_data)} samples.")
@@ -601,12 +609,10 @@ class ChamberInterpolationDataset(Dataset):
         elif self.processing_method == 'interpolate':
             pass # interpolation, all data are used in model 
         
-        # x_normalized = (x_raw - self.mean_vals) / self.std_vals
+        x_normalized = (x_raw - self.mean_vals) / self.std_vals
+        y_normalized = (y_raw - self.y_mean) / self.y_std
+        # x_normalized = x_raw
         # y_normalized = y_raw
-        x_normalized = x_raw
-        y_normalized = y_raw
         
-        x_tensor = torch.tensor(x_normalized, dtype=torch.float32)
-        y_tensor = torch.tensor(y_normalized, dtype=torch.float32)
         
-        return x_tensor, y_tensor
+        return x_normalized, y_normalized

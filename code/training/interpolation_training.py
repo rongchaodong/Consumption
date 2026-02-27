@@ -75,6 +75,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         running_loss = 0.0
         model.train()
         for batch_X, batch_y in train_dataloader:
+            batch_X = batch_X.to(config.device)
+            batch_y = batch_y.to(config.device)
             # if torch.isnan(batch_X).any():
             #     continue
             # print("batch_X shape:", batch_X)
@@ -111,6 +113,8 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         all_targets = []
         with torch.no_grad():
             for batch_X, batch_y in test_dataloader:
+                batch_X = batch_X.to(config.device)
+                batch_y = batch_y.to(config.device)
                 final_input, prediction = model(batch_X)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))

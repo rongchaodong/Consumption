@@ -4,7 +4,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
-from dataset import FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset
+from dataset import ChamberInterpolationDataset, FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset
 from learnable_hierarchical import LearnableHierarchicalWrapper
 import geopandas as gpd
 
@@ -23,7 +23,7 @@ parser.add_argument("--dataset", type=str, default="fluxnet", help="Dataset sele
 args = parser.parse_args()
 
 from config import Config
-config = Config()
+config = Config(interpolation=True)
 
 plt.rcParams['font.family'] = 'serif'
 plt.rcParams['font.serif'] = ['Times New Roman']
@@ -329,32 +329,28 @@ def draw_all_chamber_plots():
 
 
 def draw_summary_and_map():
-    path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
+    path = f'../model_save/lstm/inter_chamber.pth'
     model = LSTM(config).to(config.device)
-    model.load_state_dict(torch.load(path, weights_only=True))
+    # model.load_state_dict(torch.load(path, weights_only=True))
     
-    test_dataset = ChamberBaselineDataset(config, mode='test')
+    test_dataset = ChamberInterpolationDataset(config, mode='test')
     test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
     
-    train_dataset = ChamberBaselineDataset(config, mode='train')
+    train_dataset = ChamberInterpolationDataset(config, mode='train')
     train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
     
     test_dataset.mean_vals = train_dataset.mean_vals
     test_dataset.std_vals = train_dataset.std_vals
 
-    scatter_data = {'r2': [], 'nrmse': [], 'type': []}
+    pred_vs_true_data = {'true': [], 'pred': [], 'type': []}
     
-    # site_map_data = { 'Site_Name': {'r2_list': [], 'lat': x, 'lon': y} }
-    site_map_data = {} 
 
     def collect_metrics(dataloader, dataset, mode):
         model.eval()
         with torch.no_grad():
             for i, (batch_x, batch_y) in enumerate(dataloader):
-                site_name, year = dataset.samples[i]
-                
-                lat = site_name.split('_')[0]
-                lon = site_name.split('_')[1]
+                batch_x = batch_x.to(config.device)
+                batch_y = batch_y.to(config.device)
 
                 _, prediction = model(batch_x)
                 pred = prediction.cpu().numpy().reshape(-1)
@@ -364,51 +360,120 @@ def draw_summary_and_map():
                 if np.sum(mask) == 0:
                     continue
 
-                r2 = r2_score(target[mask], pred[mask])
-                if r2 < -10000:
-                    print(target[mask], pred[mask])
-                rmse = np.sqrt(mean_squared_error(target[mask], pred[mask]))
-                # nrmse = rmse / np.mean(target[mask])
-                nrmse = rmse / (np.max(target[mask]) - np.min(target[mask])) if (np.max(target[mask]) - np.min(target[mask])) != 0 else 0
-
-                scatter_data['r2'].append(r2)
-                scatter_data['nrmse'].append(nrmse)
-                scatter_data['type'].append(mode)
-                if r2 < -100:
-                    print('r2 less than 100 sites:', site_name, year, r2)
-
-                if site_name not in site_map_data:
-                    site_map_data[site_name] = {'r2_list': [], 'lat': lat, 'lon': lon}
+                valid_target = target[mask]
+                valid_pred = pred[mask]
                 
-                site_map_data[site_name]['r2_list'].append(r2)
+                pred_vs_true_data['true'].extend(valid_target.tolist())
+                pred_vs_true_data['pred'].extend(valid_pred.tolist())
+                pred_vs_true_data['type'].extend([mode] * len(valid_target))
+
 
     collect_metrics(train_dataloader, train_dataset, 'train')
     collect_metrics(test_dataloader, test_dataset, 'test')
 
     plt.figure(figsize=(10, 8))
     
-    train_idx = [i for i, t in enumerate(scatter_data['type']) if t == 'train']
-    test_idx = [i for i, t in enumerate(scatter_data['type']) if t == 'test']
+    all_true = np.array(pred_vs_true_data['true'])
+    all_pred = np.array(pred_vs_true_data['pred'])
+    all_types = np.array(pred_vs_true_data['type'])
     
-    all_r2 = np.array(scatter_data['r2'])
-    all_nrmse = np.array(scatter_data['nrmse'])
+    train_mask = (all_types == 'train')
+    test_mask = (all_types == 'test')
     
-    plt.scatter(all_r2[train_idx], all_nrmse[train_idx], alpha=0.3, c='blue', label='Train')
-    plt.scatter(all_r2[test_idx], all_nrmse[test_idx], alpha=0.8, c='red', marker='^', label='Test')
+    plt.scatter(all_true[train_mask], all_pred[train_mask], 
+                alpha=0.3, c='blue', s=15, label='Train')
+    plt.scatter(all_true[test_mask], all_pred[test_mask], 
+                alpha=0.5, c='red', s=20, marker='^', label='Test')
     
-    plt.title(f'Overall Performance: R2 vs NRMSE', fontsize=16)
-    plt.xlabel('R2 Score', fontsize=14)
-    plt.ylabel('NRMSE', fontsize=14)
+    min_val = min(np.min(all_true), np.min(all_pred))
+    max_val = max(np.max(all_true), np.max(all_pred))
+    
+    plt.plot([min_val, max_val], [min_val, max_val], 'k--', lw=2, label='1:1 Line (Perfect Prediction)')
+    
+    plt.title('Predicted vs. True Values', fontsize=16)
+    plt.xlabel('True Values (Label Y)', fontsize=14)
+    plt.ylabel('Predicted Values (Predicted Y)', fontsize=14)
+    
+    plt.xlim(min_val, max_val)
+    plt.ylim(min_val, max_val)
+    
     plt.legend()
     plt.grid(True, alpha=0.3)
-    plt.savefig(f'figure/{args.dataset}_consumption_only_scatter_all_samples.pdf', dpi=300)
+    
+    plt.savefig(f'figure/{args.dataset}_consumption_pred_vs_true.pdf', dpi=300)
     plt.close()
 
+def plot_individual_sites_timeseries():
+    path = f'../model_save/lstm/inter_chamber.pth'
+    model = LSTM(config).to(config.device)
+    model.load_state_dict(torch.load(path, weights_only=True))
+    model.eval()
+    
+    test_dataset = ChamberInterpolationDataset(config, mode='test')
+    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=True) 
+    train_dataset = ChamberInterpolationDataset(config, mode='train')
+    
+    test_dataset.mean_vals = train_dataset.mean_vals
+    test_dataset.std_vals = train_dataset.std_vals
+    
+    fig, axes = plt.subplots(len(test_dataloader), 1, figsize=(16, 6*len(test_dataloader)))
+    
+    plotted_count = 0
+    
+    with torch.no_grad():
+        for i, (batch_x, batch_y) in enumerate(test_dataloader):
+                
+            batch_x = batch_x.to(config.device)
+            batch_y = batch_y.to(config.device)
+            
+            
+            _, prediction = model(batch_x)
+            pred = prediction.cpu().numpy().reshape(-1) 
+            target = batch_y.cpu().numpy().reshape(-1) 
 
+            pred = pred * test_dataset.y_std + test_dataset.y_mean
+            target = target * test_dataset.y_std + test_dataset.y_mean
+
+            mask = ~np.isnan(target)
+            if np.sum(mask) == 0:
+                continue
+                
+            valid_target = target[mask]
+            valid_pred = pred[mask]
+            
+            R2 = r2_score(valid_target, valid_pred)
+            rmse = np.sqrt(mean_squared_error(valid_target, valid_pred))
+            val_range = np.max(valid_target) - np.min(valid_target)
+            nrmse = rmse / val_range if val_range != 0 else 0
+
+            ax = axes[plotted_count]
+            
+            ax.plot(target, label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
+            ax.plot(pred, label='lstm', linewidth=3, color='green', alpha=0.8)
+
+            ax.set_title(f'nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=22, fontweight='bold')
+
+            ax.set_xlabel('Month of Year', fontsize=26, fontweight='bold')
+            ax.set_ylabel('Methane Consumption', fontsize=26, fontweight='bold')
+
+            ax.legend(loc='best', fontsize=18)
+            
+            ax.set_xticks(range(12))
+            ax.set_xticklabels(range(1, 13), fontsize=24)
+            ax.tick_params(axis='y', labelsize=24)
+
+            ax.grid(True, alpha=0.3)
+            
+            plotted_count += 1
+            
+    plt.tight_layout()
+    plt.savefig(f'figure/{args.dataset}_10_sites_scrollable.pdf', dpi=300)
+    plt.close()
 
 def main():
     if args.dataset == "chamber":
         # draw_all_chamber_plots()
         draw_summary_and_map()
+        plot_individual_sites_timeseries()
 
 main()
