@@ -24,18 +24,6 @@ class TEMTemporalDataset(Dataset):
             if config.data_source == "full":
                 self.input_files = [f"../../data_processed/TEM/full/input_{year}.npy" for year in self.years]
                 self.output_files = [f"../../data_processed/TEM/full/output_{year}.npy" for year in self.years]
-            elif config.data_source == "seq":
-                self.input_files = [f"../../data_processed/TEM/seq/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/seq/output_{year}.npy" for year in self.years]
-            elif config.data_source == "sparse":
-                self.input_files = [f"../../data_processed/TEM/sparse/temporal/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/sparse/temporal/output_{year}.npy" for year in self.years]
-            elif config.data_source == "1percent":
-                self.input_files = [f"../../data_processed/TEM/1percent/temporal/input_{year}.npy" for year in self.years]
-                self.output_files = [f"../../data_processed/TEM/1percent/temporal/output_{year}.npy" for year in self.years]
-        elif config.data_type == "random":
-            self.input_files = [f"../../data_processed/TEM/temporal/input_{year}.npy" for year in self.years]
-            self.output_files = [f"../../data_processed/TEM/temporal/output_{year}.npy" for year in self.years]
         
         self.inputs_mmap = [np.load(f, mmap_mode='r') for f in self.input_files]
         self.outputs_mmap = [np.load(f, mmap_mode='r') for f in self.output_files]
@@ -610,9 +598,9 @@ class ChamberInterpolationDataset(Dataset):
             pass # interpolation, all data are used in model 
         
         x_normalized = (x_raw - self.mean_vals) / self.std_vals
-        y_normalized = (y_raw - self.y_mean) / self.y_std
+        # y_normalized = (y_raw - self.y_mean) / self.y_std
         # x_normalized = x_raw
-        # y_normalized = y_raw
+        y_normalized = y_raw
         
         
         return x_normalized, y_normalized

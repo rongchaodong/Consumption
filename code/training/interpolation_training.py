@@ -21,7 +21,7 @@ parser.add_argument("--dataset", type=str, help="Dataset selection: FLUXNET or c
 parser.add_argument("--model", type=str, help="Model selection")
 parser.add_argument("--interpolate", type=str, default="interpolate", help="Model selection: interpolate, or copy")
 parser.add_argument("--epoch", type=int, default=1000, help="Training epoches")
-parser.add_argument("--lr", type=float, default=0.005, help="Learning rate")
+parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 args = parser.parse_args()
 
 

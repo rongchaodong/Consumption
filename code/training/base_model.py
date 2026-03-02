@@ -170,7 +170,7 @@ def main():
             test_dataset = TEMTemporalDataset(config, test_years, train=False)
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals
-            test_dataloader = DataLoader(test_dataset, batch_size=512, shuffle=False, num_workers=4, persistent_workers=True)
+            test_dataloader = DataLoader(test_dataset, batch_size=512, shuffle=False, num_workers=2, persistent_workers=True)
             obs_train(args.epoch, train_dataloader, test_dataloader)
         elif args.dataset == "MeMo":
             train_years = range(1990, 2000)

@@ -104,33 +104,33 @@ class Interpolation(nn.Module):
     def forward(self, batch_X):
         final_naive_X = self.interpolator(batch_X) # (B, 10, 12, 22) -> (B, 12, 22) 
         
-        _, prediction = self.lstm(final_naive_X[:, :, 3:22]) # remove lat and lon for pretrained prediction
+        # _, prediction = self.lstm(final_naive_X[:, :, 3:22]) # remove lat and lon for pretrained prediction
+        final_X = final_naive_X.clone()
+        _ , prediction = self.pretrained_model(final_X[:, :, 3:22])
 
-        # _ , prediction = self.pretrained_model(final_X[:, :, 3:22])
+        # inr_x = self.inr_data_process(batch_X.clone()) # (B, 12, 4)
+        # inr_prediction = self.inr_model(inr_x) # (B, 12, 2)
 
-        inr_x = self.inr_data_process(batch_X.clone()) # (B, 12, 4)
-        inr_prediction = self.inr_model(inr_x) # (B, 12, 2)
-
-        mean = [76.13058849, 7.12832715]
-        std = [89.70062584, 16.44352532]
-        # check tair with groudtruth
-        # inr_prediction_tair = inr_prediction[:, :, 0] * std[1] + mean[1]
-        inr_prediction_prec = inr_prediction[:, :, 1] * std[0] + mean[0]
+        # mean = [76.13058849, 7.12832715]
+        # std = [89.70062584, 16.44352532]
+        # # check tair with groudtruth
+        # # inr_prediction_tair = inr_prediction[:, :, 0] * std[1] + mean[1]
+        # inr_prediction_prec = inr_prediction[:, :, 1] * std[0] + mean[0]
     
         
-        mask = ~torch.isnan(batch_X[:, 9, :, :][:, :, 17]) # TAIR valid mask
-        inr_prediction_prec_masked = inr_prediction_prec[mask]
+        # mask = ~torch.isnan(batch_X[:, 9, :, :][:, :, 17]) # TAIR valid mask
+        # inr_prediction_prec_masked = inr_prediction_prec[mask]
         
-        center_prec = batch_X[:, 4, :, :][:, :, 15].clone() # SIM PREC (B, 12)
-        final_prec = torch.where(mask, inr_prediction_prec, center_prec) # (B, 12)
-        final_tair = torch.where(mask, batch_X[:, 9, :, :][:, :, 17].clone(), batch_X[:, 4, :, :][:, :, 17].clone()) # (B, 12)
+        # center_prec = batch_X[:, 4, :, :][:, :, 15].clone() # SIM PREC (B, 12)
+        # final_prec = torch.where(mask, inr_prediction_prec, center_prec) # (B, 12)
+        # final_tair = torch.where(mask, batch_X[:, 9, :, :][:, :, 17].clone(), batch_X[:, 4, :, :][:, :, 17].clone()) # (B, 12)
         
-        final_X = batch_X[:, 4, :, :].clone()           
-        final_X[:, :, 0:3] = batch_X[:, 9, :, :][:, :, 0:3].clone()    
-        final_X[:, :, 17] = final_tair        
-        final_X[:, :, 15] = final_prec    
+        # final_X = batch_X[:, 4, :, :].clone()           
+        # final_X[:, :, 0:3] = batch_X[:, 9, :, :][:, :, 0:3].clone()    
+        # final_X[:, :, 17] = final_tair        
+        # final_X[:, :, 15] = final_prec    
 
-        _, prediction = self.lstm(final_X[:, :, 3:22]) # (B, 12, 19) -> (B, 12, 1)
+        # _, prediction = self.lstm(final_X[:, :, 3:22]) # (B, 12, 19) -> (B, 12, 1)
 
         # if inr_prediction_prec_masked.numel() > 0:
         #     print("----"*5)
