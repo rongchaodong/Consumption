@@ -604,3 +604,51 @@ class ChamberInterpolationDataset(Dataset):
         
         
         return x_normalized, y_normalized
+
+
+class ChamberAllDataset(Dataset):
+    def __init__(self, config, mode='train'):
+        self.config = config
+        self.mode = mode
+        
+        data_dir = '../../data_processed/chamber/all/'
+        
+        if mode == 'train':
+            self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
+            self.y_data = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
+        elif mode == 'test':
+            self.x_data = torch.tensor(np.load(f'{data_dir}test_data_x.npy'), dtype=torch.float32)
+            self.y_data = torch.tensor(np.load(f'{data_dir}test_data_y.npy'), dtype=torch.float32)
+        self.mean_vals = None
+        self.std_vals = None
+
+        self.y_mean = np.nanmean(self.y_data, axis=(0))
+        self.y_std = np.nanstd(self.y_data, axis=(0))
+
+        if mode == 'train':
+            self.mean_vals = np.nanmean(self.x_data, axis=(0, 1))
+            self.std_vals = np.nanstd(self.x_data, axis=(0, 1))
+            print("mean vals:", self.mean_vals)
+            print("std vals:", self.std_vals)
+
+            # self.y_mean = np.nanmean(self.y_data, axis=(0, 1))
+            # self.y_std = np.nanstd(self.y_data, axis=(0, 1))
+            # print("y mean vals:", self.y_mean)
+            # print("y std vals:", self.y_std)
+            # # exit()
+        
+        print(f"Loaded chamber all {mode} dataset with {len(self.x_data)} samples.")
+
+    def __len__(self):
+        return len(self.y_data)
+
+    def __getitem__(self, idx):
+        x_raw = self.x_data[idx]
+        y_raw = self.y_data[idx]
+        
+        x_normalized = (x_raw - self.mean_vals) / self.std_vals
+        # y_normalized = (y_raw - self.y_mean) / self.y_std
+        # x_normalized = x_raw
+        y_normalized = y_raw
+        
+        return x_normalized, y_normalized

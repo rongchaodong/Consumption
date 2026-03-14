@@ -23,7 +23,7 @@ parser.add_argument("--dataset", type=str, default="fluxnet", help="Dataset sele
 args = parser.parse_args()
 
 from config import Config
-config = Config(interpolation=True)
+config = Config(interpolation=False)
 
 plt.rcParams['font.family'] = 'serif'
 plt.rcParams['font.serif'] = ['Times New Roman']
@@ -245,15 +245,32 @@ def compare_models_draw(simulated: bool, index: int = 0):
     plt.close()
 
 
-def draw_all_chamber_plots():
-    path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
-    model = LSTM(config).to(config.device)
-    model.load_state_dict(torch.load(path, weights_only=True))
-    test_dataset = ChamberBaselineDataset(config, mode='test')
-    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
-    
-    train_dataset = ChamberBaselineDataset(config, mode='train')
-    train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+def draw_all_chamber_plots(model_key: str):
+    if model_key == "chamnet":
+        path = f'../model_save/learnable_hierarchical/base_chamber.pth'
+        test_dataset = ChamberHierarchicalDataset(config, mode='test')
+        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+        
+        train_dataset = ChamberHierarchicalDataset(config, mode='train')
+        train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+        model = LearnableHierarchicalWrapper(
+            input_dim=config.input_size,  
+            annual_hidden_dim=16,
+            daily_hidden_dim=8,
+            output_dim=config.output_size,
+            inner_loss_weight=1.0,
+            enable_contrastive=False,
+            dataset=test_dataset).to(config.device)
+        model.load_state_dict(torch.load(path, weights_only=True))
+    else:
+        path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
+        model = LSTM(config).to(config.device)
+        model.load_state_dict(torch.load(path, weights_only=True))
+        test_dataset = ChamberBaselineDataset(config, mode='test')
+        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+        
+        train_dataset = ChamberBaselineDataset(config, mode='train')
+        train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
     test_dataset.mean_vals = train_dataset.mean_vals
     test_dataset.std_vals = train_dataset.std_vals
 
@@ -268,15 +285,34 @@ def draw_all_chamber_plots():
     targets_list = []
     
     with torch.no_grad():
-        for batch_x, batch_y in train_dataloader:
-            _, prediction = model(batch_x)
-            predictions_list.append(prediction.cpu().numpy().reshape(-1))
-            targets_list.append(batch_y.cpu().numpy().reshape(-1))
-
-        for batch_x, batch_y in test_dataloader:
-            _, prediction = model(batch_x)
-            predictions_list.append(prediction.cpu().numpy().reshape(-1))
-            targets_list.append(batch_y.cpu().numpy().reshape(-1))
+        if model_key == "chamnet":
+            for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in train_dataloader:
+                predictions, _, _, _ = model(
+                    batch_x_current, 
+                    batch_historical_inputs, 
+                    batch_file_idx,
+                    batch_historical_targets
+                )
+                predictions_list.append(predictions.cpu().numpy().reshape(-1))
+                targets_list.append(batch_y.cpu().numpy().reshape(-1))
+            for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
+                predictions, _, _, _ = model(
+                    batch_x_current, 
+                    batch_historical_inputs, 
+                    batch_file_idx,
+                    batch_historical_targets
+                )
+                predictions_list.append(predictions.cpu().numpy().reshape(-1))
+                targets_list.append(batch_y.cpu().numpy().reshape(-1))
+        else:
+            for batch_x, batch_y in train_dataloader:
+                _, prediction = model(batch_x)
+                predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                targets_list.append(batch_y.cpu().numpy().reshape(-1))
+            for batch_x, batch_y in test_dataloader:
+                _, prediction = model(batch_x)
+                predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                targets_list.append(batch_y.cpu().numpy().reshape(-1))
     
     print(f"Total samples: {len(predictions_list)}")
     
@@ -307,10 +343,10 @@ def draw_all_chamber_plots():
         
         
         if predictions is not None:
-            plt.plot(predictions, label='lstm', linewidth=3, color='green', alpha=0.8)
+            plt.plot(predictions, label='CHAM-net', linewidth=3, color='green', alpha=0.8)
         
         # Add title based on dataset type
-        plt.title(f'site: {site} ({year}), nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=14, fontweight='bold')
+        plt.title(f'{mode} site: {site} ({year}), nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=14, fontweight='bold')
         
         plt.xlabel('Month of Year', fontsize=26, fontweight='bold')
         plt.ylabel('Methane Consumption', fontsize=26, fontweight='bold')
@@ -321,8 +357,8 @@ def draw_all_chamber_plots():
         plt.tight_layout()
         
         # Save figure
-        plt.savefig(f'figure/consumption_only/{args.dataset}_{index}_{site}_{year}.pdf', dpi=300)
-        print(f"Saved: figure/consumption_only/{args.dataset}_{index}_{site}_{year}.pdf")
+        plt.savefig(f'figure/all/{args.dataset}_{index}_{site}_{year}.pdf', dpi=300)
+        print(f"Saved: figure/all/{args.dataset}_{index}_{site}_{year}.pdf")
         
         plt.close()
 
@@ -472,8 +508,8 @@ def plot_individual_sites_timeseries():
 
 def main():
     if args.dataset == "chamber":
-        # draw_all_chamber_plots()
-        draw_summary_and_map()
-        plot_individual_sites_timeseries()
+        draw_all_chamber_plots("chamnet")
+        # draw_summary_and_map()
+        # plot_individual_sites_timeseries()
 
 main()
