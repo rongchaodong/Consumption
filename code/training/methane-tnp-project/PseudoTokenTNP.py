@@ -1,0 +1,648 @@
+from abc import ABC
+import torch
+import torch.nn as nn
+from typing import Callable, Iterable, List, Tuple, Union, Optional
+import einops
+import itertools
+import math
+import torch.distributions as td
+
+class MLP(nn.Module):
+    def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2):
+        super().__init__()
+        net = []
+        for i in range(layers):
+            d_in = in_dim if i == 0 else hidden_dim
+            d_out = out_dim if i == layers - 1 else hidden_dim
+            net.append(nn.Linear(d_in, d_out))
+            if i < layers - 1:
+                net.append(nn.ReLU())
+        self.net = nn.Sequential(*net)
+
+    def forward(self, x):
+        return self.net(x)
+
+class MHCAGridDecoder(nn.Module):
+    def __init__(
+        self,
+        mhca_layer: nn.Module,
+        top_k_ctot: Optional[int] = 3,
+        roll_dims: Optional[Tuple[int, ...]] = None,
+    ):
+        super().__init__()
+
+        self.mhca_layer = mhca_layer
+        self.top_k_ctot = top_k_ctot
+        self.roll_dims = roll_dims
+
+    def forward(
+        self, xc: torch.Tensor, zc: torch.Tensor, xt: torch.Tensor, zt: torch.Tensor
+    ) -> torch.Tensor:
+
+        zc_flat, _ = flatten_grid(zc)
+        if self.top_k_ctot is not None:
+            num_batches, nt = zt.shape[:2]
+
+            # (batch_size, n, k).
+            nearest_idx, mask = nearest_gridded_neighbours(
+                xt,
+                xc,
+                k=self.top_k_ctot,
+                roll_dims=self.roll_dims,
+            )
+
+            batch_idx = (
+                torch.arange(num_batches)
+                .unsqueeze(-1)
+                .unsqueeze(-1)
+                .repeat(1, nt, nearest_idx.shape[-1])
+            )
+
+            nearest_zc = zc_flat[
+                batch_idx,
+                nearest_idx,
+            ]
+
+            # Rearrange tokens.
+            zt = einops.rearrange(zt, "b n e -> (b n) 1 e")
+            nearest_zc = einops.rearrange(nearest_zc, "b n k e -> (b n) k e")
+            mask = einops.rearrange(mask, "b n e -> (b n) 1 e")
+
+            # Do the MHCA operation, reshape and return.
+            zt = self.mhca_layer(zt, nearest_zc, mask=mask)
+
+            zt = einops.rearrange(zt, "(b n) 1 e -> b n e", b=num_batches)
+        else:
+            zt = self.mhca_layer(zt, zc_flat)
+
+        return zt
+
+def preprocess_observations(
+    xt: torch.Tensor,
+    yc: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    yt = torch.zeros(xt.shape[:-1] + yc.shape[-1:]).to(yc)
+    yc = torch.cat((yc, torch.zeros(yc.shape[:-1] + (1,)).to(yc)), dim=-1)
+    yt = torch.cat((yt, torch.ones(yt.shape[:-1] + (1,)).to(yt)), dim=-1)
+
+    return yc, yt
+
+def construct_grid(
+    grid_range: Tuple[Tuple[float, float], ...],
+    points_per_dim: Tuple[int, ...],
+) -> torch.Tensor:
+    grid_range_ = torch.as_tensor(grid_range)
+    grid = torch.stack(
+        torch.meshgrid(
+            *[
+                torch.linspace(
+                    grid_range_[i, 0],
+                    grid_range_[i, 1],
+                    steps=points_per_dim[i],
+                    dtype=torch.float,
+                )
+                for i in range(len(grid_range))
+            ]
+        ),
+        dim=-1,
+    )
+
+    return grid
+
+def flatten_grid(
+    x: torch.Tensor,
+) -> Tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+    grid_shape = x.shape[1:-1]
+    n_strings = [f"n{i}" for i in range(len(grid_shape))]
+    grid_pattern = f"b {' '.join(n_strings)} e"
+    flat_pattern = f"b ({' '.join(n_strings)}) e"
+    grid_to_flat = grid_pattern + " -> " + flat_pattern
+    flat_to_grid = flat_pattern + " -> " + grid_pattern
+    reshape_vars = dict(zip(n_strings, grid_shape))
+
+    def grid_to_flat_fn(x: torch.Tensor) -> torch.Tensor:
+        return einops.rearrange(x, grid_to_flat)
+
+    def flat_to_grid_fn(x: torch.Tensor) -> torch.Tensor:
+        return einops.rearrange(x, flat_to_grid, **reshape_vars)
+
+    return grid_to_flat_fn(x), flat_to_grid_fn
+
+def coarsen_grid(
+    grid: torch.Tensor,
+    output_grid: Optional[Tuple[int, ...]] = None,
+    coarsen_factors: Optional[Tuple[int, ...]] = None,
+    ignore_dims: Optional[Tuple[int, ...]] = None,
+) -> torch.Tensor:
+
+    # dim = grid.ndim - 2
+    assert (
+        output_grid is not None or coarsen_factors is not None
+    ), "Must specify either output_grid or coarsen_factors."
+
+    grid_shape = torch.as_tensor(grid.shape[1:-1])
+    if ignore_dims is not None:
+        # Make ignore_dims positive indexes.
+        ignore_dims = tuple(
+            dim + len(grid_shape) if dim < 0 else dim for dim in ignore_dims
+        )
+        # Modify output_grid to account for ignored dimensions.
+        if output_grid is not None:
+            output_grid = tuple(
+                output_grid[i] for i in range(len(output_grid)) if i not in ignore_dims
+            )
+        if coarsen_factors is not None:
+            coarsen_factors = tuple(
+                coarsen_factors[i]
+                for i in range(len(coarsen_factors))
+                if i not in ignore_dims
+            )
+
+        # Merge ignored dimension with batch dimension.
+        ignore_dims_vars = dict(
+            zip(
+                [f"d{i}" for i in ignore_dims],
+                [grid_shape[i] for i in ignore_dims],
+            )
+        )
+        original_pattern = (
+            "m " + " ".join([f"d{i}" for i in range(len(grid.shape[1:-1]))]) + " d"
+        )
+        merged_pattern = (
+            "(m "
+            + " ".join([f"d{i}" for i in ignore_dims])
+            + ") "
+            + " ".join(
+                [f"d{i}" for i in range(len(grid.shape[1:-1])) if i not in ignore_dims]
+            )
+            + " d"
+        )
+        # So original grid is not modified.
+        grid_ = einops.rearrange(grid, original_pattern + " -> " + merged_pattern)
+    else:
+        grid_ = grid
+
+    # Coarsen inputs using interpolation.
+    coarse_grid = torch.nn.functional.interpolate(
+        grid_.movedim(-1, 1),
+        size=output_grid,
+        scale_factor=coarsen_factors,
+        mode="bilinear",
+        align_corners=False,
+    )
+    coarse_grid = coarse_grid.movedim(1, -1)
+
+    # Unmerge ignored dimensions.
+    if ignore_dims is not None:
+        coarse_grid = einops.rearrange(
+            coarse_grid, merged_pattern + " -> " + original_pattern, **ignore_dims_vars
+        )
+
+    return coarse_grid
+
+def nearest_gridded_neighbours(
+    x: torch.Tensor,
+    x_grid: torch.Tensor,
+    k: int = 1,
+    roll_dims: Optional[Tuple[int, ...]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    grid_shape = torch.as_tensor(x_grid.shape[1:-1], device=x.device)
+    x_grid_flat, _ = flatten_grid(x_grid)
+
+    # Get number of neighbors along each dimension.
+    dim_x = x.shape[-1]
+    num_grid_spacings = math.ceil(k ** (1 / dim_x))
+
+    # Set roll_dims to the actual index if they are specified as (-x, )
+    num_dims = len(grid_shape)
+    if roll_dims is not None:
+        roll_dims = tuple(roll_dim % num_dims for roll_dim in roll_dims)
+
+    # Quick calculation of nearest grid neighbour.
+    x_grid_min = x_grid_flat.amin(dim=1)
+    x_grid_max = x_grid_flat.amax(dim=1)
+    x_grid_spacing = (x_grid_max - x_grid_min) / (grid_shape - 1)
+
+    nearest_multi_idx = (
+        x - x_grid_min[:, None, :] + x_grid_spacing[:, None, :] / 2
+    ) // x_grid_spacing[:, None, :]
+
+    # Generate a base grid for combinations of grid_spacing offsets from main neighbor.
+    base_grid = torch.tensor(
+        list(
+            itertools.product(
+                torch.arange(
+                    -num_grid_spacings // 2 + num_grid_spacings % 2,
+                    num_grid_spacings // 2 + 1,
+                ),
+                repeat=dim_x,
+            )
+        ),
+        device=x.device,
+    ).float()
+
+    # Reshape and expand the base grid
+    base_grid = base_grid.view(1, 1, -1, dim_x).expand(
+        *nearest_multi_idx.shape[:-1], -1, -1
+    )
+    # Expand the indices of nearest neighbors to account for more than 1.
+    nearest_multi_idx_expanded = nearest_multi_idx.unsqueeze(2).expand(
+        -1, -1, (num_grid_spacings + 1 - num_grid_spacings % 2) ** dim_x, -1
+    )
+    # Generate all combinations by adding the offsets to the main neighbor.
+    nearest_multi_idx = nearest_multi_idx_expanded + base_grid
+
+    # If not rolling_dims, do not allow neighbors to go off-grid.
+    # Otherwise, roll the grid along the specified dimension.
+    if roll_dims is None:
+        nearest_multi_idx = torch.max(
+            torch.min(nearest_multi_idx, grid_shape - 1), torch.zeros_like(grid_shape)
+        ).squeeze(-2)
+    else:
+        nearest_multi_idx = torch.cat(
+            [
+                (
+                    torch.max(
+                        torch.min(nearest_multi_idx[..., i], grid_shape[i] - 1),
+                        torch.tensor(0),
+                    ).unsqueeze(-1)
+                    if (i not in roll_dims)
+                    # else (nearest_multi_idx[..., i] % grid_shape[i]).unsqueeze(-1)
+                    else (
+                        (nearest_multi_idx[..., i] % grid_shape[i])
+                        + (nearest_multi_idx[..., i] // grid_shape[i])
+                    ).unsqueeze(-1)
+                )
+                for i in range(num_dims)
+            ],
+            dim=-1,
+        ).squeeze(-2)
+
+    # Get strides.
+    strides = torch.flip(
+        torch.cumprod(
+            torch.cat(
+                (
+                    torch.ones((1,), device=grid_shape.device),
+                    torch.flip(grid_shape, dims=(0,)),
+                ),
+                dim=0,
+            ),
+            dim=0,
+        )[:-1],
+        dims=(0,),
+    )
+
+    # (batch_size, nt, num_neighbors).
+    if k == 1:
+        nearest_idx = (
+            (nearest_multi_idx * strides).sum(dim=-1).type(torch.int).unsqueeze(-1)
+        )
+    else:
+        nearest_idx = (
+            (nearest_multi_idx * strides).sum(dim=-1).type(torch.int).unsqueeze(-1)
+        ).squeeze(-1)
+
+    if k != 1:
+        # Get mask for MHCA.
+        mask = torch.ones_like(nearest_idx, dtype=torch.bool)
+
+        # Sort nearest_idx.
+        sorted_nearest_idx, indices = torch.sort(nearest_idx, dim=-1, stable=True)
+
+        # Find first occurence where consecutive elements are different.
+        first_occurrence = torch.ones_like(sorted_nearest_idx, dtype=torch.bool)
+        first_occurrence[..., 1:] = (
+            sorted_nearest_idx[..., 1:] != sorted_nearest_idx[..., :-1]
+        )
+
+        # Back to the original shape.
+        original_indices = torch.argsort(indices, dim=-1)
+        mask = torch.gather(first_occurrence, dim=-1, index=original_indices)
+    else:
+        mask = None
+
+    return nearest_idx, mask
+
+def complex_log(float_input: torch.Tensor, eps=1e-6) -> torch.ComplexType:
+    eps = float_input.new_tensor(eps)
+    real = float_input.abs().maximum(eps).log()
+    imag = (float_input < 0).to(float_input.dtype) * torch.pi
+
+    return torch.complex(real, imag)
+
+
+def associative_scan(
+    values: torch.Tensor, coeffs: torch.Tensor, dim: int
+) -> torch.Tensor:
+    log_values = complex_log(values.float())
+    log_coeffs = complex_log(coeffs.float())
+    a_star = torch.cumsum(log_coeffs, dim=dim)
+    log_x0_plus_b_star = torch.logcumsumexp(log_values - a_star, dim=dim)
+    log_x = a_star + log_x0_plus_b_star
+
+    return torch.exp(log_x).real
+
+def compute_cumcount_idx(nearest_idx: torch.Tensor) -> torch.Tensor:
+
+    _, inverse_indices = torch.unique(nearest_idx, return_inverse=True)
+
+    sorted_indices = nearest_idx.argsort(dim=1, stable=True)
+    inverse_indices_sorted = inverse_indices.gather(1, sorted_indices).type(torch.long)
+    unsorted_indices = sorted_indices.argsort(dim=1, stable=True)
+
+    # Store changes in value.
+    inverse_indices_diff = inverse_indices_sorted - inverse_indices_sorted.roll(
+        1, dims=1
+    )
+    inverse_indices_diff = torch.where(
+        inverse_indices_diff == 0,
+        torch.ones_like(inverse_indices_diff),
+        torch.zeros_like(inverse_indices_diff),
+    )
+    inverse_indices_diff[:, 0] = torch.zeros_like(inverse_indices_diff[:, 0])
+
+    adjusted_cumsum = associative_scan(
+        inverse_indices_diff, inverse_indices_diff, dim=1
+    )
+    adjusted_cumsum = adjusted_cumsum.round().int()
+    cumcount_idx = adjusted_cumsum.gather(1, unsorted_indices)
+
+    return cumcount_idx
+
+
+def construct_nearest_neighbour_matrix(
+    nearest_idx: torch.Tensor,
+    cumcount_idx: torch.Tensor,
+    x: torch.Tensor,
+    x_grid: Optional[torch.Tensor] = None,
+    num_grid_points: Optional[int] = None,
+    concatenate_x_grid: bool = False,
+):
+    num_batches, num_points = x.shape[:2]
+
+    # Flatten grid.
+    if x_grid is not None:
+        x_grid_flat, _ = flatten_grid(x_grid)
+    else:
+        assert concatenate_x_grid == False
+
+    # For constructing tensors later on.
+    n_batch_idx = torch.arange(num_batches).unsqueeze(-1).repeat(1, num_points)
+    n_range_idx = torch.arange(num_points).repeat(num_batches, 1)
+    m_batch_idx_flat = torch.arange(num_batches).repeat_interleave(num_grid_points)
+    m_range_idx_flat = torch.arange(num_grid_points).repeat(num_batches)
+
+    # Max patch size.
+    max_patch = cumcount_idx.amax() + (2 if concatenate_x_grid else 1)
+
+    # Create tensor with for each grid-token all nearest off-grid + itself in third axis.
+    joint_grid = torch.full(
+        (num_batches * num_grid_points, max_patch, x.shape[-1]),
+        -torch.inf,
+        device=x.device,
+    )
+
+    # Add nearest off the grid points to each on_the_grid point.
+    idx_shifter = torch.arange(
+        0, num_batches * num_grid_points, num_grid_points, device=x.device
+    ).repeat_interleave(num_points)
+    joint_grid[nearest_idx.flatten() + idx_shifter, cumcount_idx.flatten()] = x[
+        n_batch_idx.flatten(), n_range_idx.flatten()
+    ]
+
+    if concatenate_x_grid:
+        joint_grid[torch.arange(num_batches * num_grid_points), -1] = x_grid_flat[
+            m_batch_idx_flat, m_range_idx_flat
+        ]
+
+    # Mask out fake values and replace with value that won't overflow.
+    att_mask = torch.ones(
+        num_batches * num_grid_points, 1, max_patch, device=x.device, dtype=torch.bool
+    )
+    att_mask[(joint_grid.sum(-1) == -float("inf")).unsqueeze(1)] = False
+    joint_grid = torch.masked_fill(joint_grid, joint_grid == -float("inf"), 0.0)
+
+    return joint_grid, att_mask
+
+def mhca_to_grid(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    x_grid: torch.Tensor,
+    z_grid: torch.Tensor,
+    z0_grid: torch.Tensor,
+    mhca: nn.Module,
+) -> torch.Tensor:
+    # Get number of grid points.
+    x_grid_flat, _ = flatten_grid(x_grid)
+    num_grid_points = x_grid_flat.shape[1]
+
+    # (batch_size, k)
+    nearest_idx, _ = nearest_gridded_neighbours(x, x_grid, k=1)
+    nearest_idx = nearest_idx[..., 0]
+
+    # Cumulative count.
+    cumcount_idx = compute_cumcount_idx(nearest_idx)
+
+    joint_grid, att_mask = construct_nearest_neighbour_matrix(
+        nearest_idx, cumcount_idx, z, z_grid, num_grid_points, concatenate_x_grid=True
+    )
+
+    # Rearrange latents.
+    z0_grid_flat, flat_to_grid_fn = flatten_grid(z0_grid)
+    z0_grid_flat = einops.rearrange(z0_grid_flat, "b m e -> (b m) 1 e")
+
+    # Finally! Do the MHCA operation.
+    z_grid = mhca(z0_grid_flat, joint_grid, mask=att_mask)
+
+    # Reshape output.
+    z_grid = einops.rearrange(z_grid, "(b s) 1 e -> b s e", b=x.shape[0])
+
+    # Unflatten and return.
+    z_grid = flat_to_grid_fn(z_grid)
+
+    return z_grid
+
+class PseudoTokenGridEncoder(nn.Module):
+    def __init__(self, d_model=128, num_heads=4, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None):
+        super().__init__()
+
+        if grid_shape is None:
+            # Construct pseudo-tokens shared for each grid point.
+            self.latent = nn.Parameter(torch.randn(d_model), requires_grad=True)
+        else:
+            self.latent = nn.Parameter(
+                torch.randn(*grid_shape, d_model), requires_grad=True
+            )
+
+        self.grid_shape = tuple(grid_shape) if grid_shape is not None else None
+        self.coarsen_fn = coarsen_fn
+
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=8, batch_first=True)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        x_grid: torch.Tensor,
+        z_grid: Optional[torch.Tensor] = None,
+    ):
+
+        # Check whether to coarsen grid.
+        if self.grid_shape is not None:
+            # Move grid data to off the grid.
+            x = torch.cat((x, flatten_grid(x_grid)[0]), dim=1)
+            z = torch.cat((z, flatten_grid(z_grid)[0]), dim=1)
+
+            x_grid = self.coarsen_fn(
+                x_grid,
+                output_grid=self.grid_shape,
+            )
+            z_grid = None
+
+        grid_shape = x_grid.shape[1:-1]
+        grid_str = " ".join([f"n{i}" for i in range(len(grid_shape))])
+        grid_pattern = grid_str + " e"
+        grid_vars = {f"n{i}": dim for i, dim in enumerate(grid_shape)}
+
+        if self.grid_shape is not None:
+            assert self.grid_shape == grid_shape, "Grid shape mismatch."
+
+            z0_grid = einops.repeat(
+                self.latent,
+                grid_pattern + " -> b " + grid_pattern,
+                b=x.shape[0],
+            )
+        else:
+            z0_grid = einops.repeat(
+                self.latent, "e -> b " + grid_pattern, b=x.shape[0], **grid_vars
+            )
+
+        if z_grid is None:
+            z_grid = z0_grid
+
+        z_grid = mhca_to_grid(x, z, x_grid, z_grid, z0_grid, self.transformer_encoder)
+
+        return x_grid, z_grid
+
+class PseudoTokenTNP(nn.Module):
+    def __init__(self, d_x=3, d_y=1, d_model=128):
+        super().__init__()
+        # encoding: point-wise MLP model
+        self.x_encoder = MLP(d_x, d_model)
+        self.y_encoder = MLP(d_y, d_model)
+        self.xy_encoder = MLP(1+ d_x + d_y, d_model)
+        # TODO:define gridded y's dim
+        grid_dim_y = d_y
+        self.y_grid_encoder = MLP(grid_dim_y, d_model)
+        self.xy_grid_encoder = MLP(d_x + grid_dim_y, d_model)
+
+        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=4)
+        
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=8, batch_first=True)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+        
+        # an alternative is to use a transfomer decoder doing cross-attention with top-k (9) neighbors
+        self.decoder = MLP(d_model, 2 * d_y, layers=2)
+        # self.decoder = MHCAGridDecoder(self.transformer_encoder, top_k_ctot=9, roll_dims=(-1,))
+
+        self.likehood = HeteroscedasticNormalLikelihood()
+
+    def forward(self, xc_grid, yc_grid, xc_off, yc_off, xt):
+        yc_off, yt = preprocess_observations(xt, yc_off)
+        
+        # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
+        # 1.1 x input encoding
+        x = torch.cat((xc_off, xt), dim=1)
+        x_encoded = self.x_encoder(x)
+        xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
+
+        y = torch.cat((yc_off, yt), dim=1)
+        y_encoded = self.y_encoder(y)
+        yc_encoded, yt_encoded = y_encoded.split((yc_off.shape[1], yt.shape[1]), dim=1)
+
+        xc_grid_encoded = self.x_encoder(xc_grid)
+        yc_grid_encoded = self.y_grid_encoder(yc_grid)
+
+        # 1.2 concat them together and encode using xy_encoder to mix x and y 
+        zc = torch.cat((xc_encoded, yc_encoded), dim=-1)
+        zt = torch.cat((xt_encoded, yt_encoded), dim=-1)
+        zc = self.xy_encoder(zc)
+        zt = self.xy_encoder(zt)
+
+        zc_grid = torch.cat((xc_grid_encoded, yc_grid_encoded), dim=-1)
+        zc_grid = self.xy_grid_encoder(zc_grid)
+
+        # 2. encode off and gridded into xc, zc, perform cross attention to absorb off-grid into grid
+        xc_grid, zc_grid = self.grid_encoder(xc_off, zc, xc_grid, zc_grid)
+
+        # 3. transformer encoder: do the MHCA and MHSA magic
+        zt = self.transformer_encoder(xc_grid, zc_grid, xt, zt)
+
+        # 4. decode to target locations
+        zt = zt[..., -xt.shape[-2] :, :]
+        yt_pred, sigma_pred = self.likehood(self.decoder(zt), xt)
+        
+        return yt_pred, sigma_pred
+    
+class Likelihood(nn.Module):
+    def forward(self, x: torch.Tensor) -> td.Distribution:
+        raise NotImplementedError
+    
+class HeteroscedasticNormalLikelihood(Likelihood):
+    def __init__(self, min_noise: float = 0.0):
+        super().__init__()
+
+        self.min_noise = min_noise
+
+    def forward(self, x: torch.Tensor) -> td.Normal:
+        assert x.shape[-1] % 2 == 0
+
+        loc, log_var = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
+        scale = (
+            nn.functional.softplus(log_var) ** 0.5  # pylint: disable=not-callable
+            + self.min_noise
+        )
+        return td.Normal(loc, scale)
+
+
+class Embedding(nn.Module, ABC):
+    def __init__(self, active_dims: Tuple[int, ...]):
+        super().__init__()
+
+        # Which dimensions to apply the embedding to.
+        self.active_dims = active_dims
+
+class MLPWithEmbedding(MLP):
+    def __init__(
+        self,
+        embeddings: Union[Embedding, Tuple[nn.Embedding, ...]],
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+
+        if not isinstance(embeddings, Iterable):
+            embeddings = (embeddings,)
+
+        self.embeddings = nn.ModuleList(embeddings)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+
+        # Embed the input.
+        embedded_dims: List[int] = []
+        embeddings: List[torch.Tensor] = []
+        for embedding in self.embeddings:
+            embedded_dims.extend(embedding.active_dims)
+            embeddings.append(embedding(x[..., embedding.active_dims]))
+
+        embedded_dims = [
+            dim if dim >= 0 else x.shape[-1] + dim for dim in embedded_dims
+        ]
+        non_embedded_dims = [
+            dim for dim in range(x.shape[-1]) if dim not in embedded_dims
+        ]
+        x_non_embedded = x[..., non_embedded_dims]
+        x = torch.cat((x_non_embedded, *embeddings), dim=-1)
+        out = super().forward(x)
+        return out
