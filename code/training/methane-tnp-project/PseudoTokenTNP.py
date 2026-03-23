@@ -22,6 +22,69 @@ class MLP(nn.Module):
     def forward(self, x):
         return self.net(x)
 
+class MHCALayer(nn.Module):
+    """Multi-Head Cross-Attention: query attends to key/value."""
+
+    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.0):
+        super().__init__()
+        self.mhca = nn.MultiheadAttention(
+            embed_dim=d_model, num_heads=n_heads,
+            dropout=dropout, batch_first=True,
+        )
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Linear(d_model * 4, d_model),
+        )
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        kv: torch.Tensor,
+        key_padding_mask: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """
+        query: (B, N_q, D)
+        kv:    (B, N_kv, D)
+        key_padding_mask: (B, N_kv) bool, True = ignore
+        """
+        q_norm = self.norm1(query)
+        kv_norm = self.norm1(kv)  # share norm for simplicity
+        attn_out, _ = self.mhca(
+            q_norm, kv_norm, kv_norm,
+            key_padding_mask=key_padding_mask,
+        )
+        query = query + attn_out
+        query = query + self.ffn(self.norm2(query))
+        return query
+
+
+class MHSALayer(nn.Module):
+    """Multi-Head Self-Attention block."""
+
+    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.0):
+        super().__init__()
+        self.mhsa = nn.MultiheadAttention(
+            embed_dim=d_model, num_heads=n_heads,
+            dropout=dropout, batch_first=True,
+        )
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Linear(d_model * 4, d_model),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_norm = self.norm1(x)
+        attn_out, _ = self.mhsa(x_norm, x_norm, x_norm)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x
+
 class MHCAGridDecoder(nn.Module):
     def __init__(
         self,
@@ -69,7 +132,9 @@ class MHCAGridDecoder(nn.Module):
             mask = einops.rearrange(mask, "b n e -> (b n) 1 e")
 
             # Do the MHCA operation, reshape and return.
-            zt = self.mhca_layer(zt, nearest_zc, mask=mask)
+            key_padding_mask = ~mask.squeeze(1)
+            for layer in self.mhca_layer:
+                zt = layer(zt, nearest_zc, key_padding_mask=key_padding_mask)
 
             zt = einops.rearrange(zt, "(b n) 1 e -> b n e", b=num_batches)
         else:
@@ -205,12 +270,26 @@ def nearest_gridded_neighbours(
     x_grid: torch.Tensor,
     k: int = 1,
     roll_dims: Optional[Tuple[int, ...]] = None,
+    spatial_dims: Optional[Tuple[int, ...]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     grid_shape = torch.as_tensor(x_grid.shape[1:-1], device=x.device)
     x_grid_flat, _ = flatten_grid(x_grid)
 
+    num_grid_dims = len(grid_shape)  # (lat, lon)
+    coord_dims = x.shape[-1]      
+
+    if spatial_dims is not None:
+        x_spatial = x[..., list(spatial_dims)]
+        x_grid_flat_spatial = x_grid_flat[..., list(spatial_dims)]
+    elif coord_dims > num_grid_dims:
+        x_spatial = x[..., -num_grid_dims:]
+        x_grid_flat_spatial = x_grid_flat[..., -num_grid_dims:]
+    else:
+        x_spatial = x
+        x_grid_flat_spatial = x_grid_flat
+
     # Get number of neighbors along each dimension.
-    dim_x = x.shape[-1]
+    dim_x = x_spatial.shape[-1]
     num_grid_spacings = math.ceil(k ** (1 / dim_x))
 
     # Set roll_dims to the actual index if they are specified as (-x, )
@@ -219,12 +298,12 @@ def nearest_gridded_neighbours(
         roll_dims = tuple(roll_dim % num_dims for roll_dim in roll_dims)
 
     # Quick calculation of nearest grid neighbour.
-    x_grid_min = x_grid_flat.amin(dim=1)
-    x_grid_max = x_grid_flat.amax(dim=1)
+    x_grid_min = x_grid_flat_spatial.amin(dim=1)
+    x_grid_max = x_grid_flat_spatial.amax(dim=1)
     x_grid_spacing = (x_grid_max - x_grid_min) / (grid_shape - 1)
 
     nearest_multi_idx = (
-        x - x_grid_min[:, None, :] + x_grid_spacing[:, None, :] / 2
+        x_spatial - x_grid_min[:, None, :] + x_grid_spacing[:, None, :] / 2
     ) // x_grid_spacing[:, None, :]
 
     # Generate a base grid for combinations of grid_spacing offsets from main neighbor.
@@ -401,6 +480,7 @@ def construct_nearest_neighbour_matrix(
         (num_batches * num_grid_points, max_patch, x.shape[-1]),
         -torch.inf,
         device=x.device,
+        dtype=x.dtype,
     )
 
     # Add nearest off the grid points to each on_the_grid point.
@@ -448,12 +528,17 @@ def mhca_to_grid(
         nearest_idx, cumcount_idx, z, z_grid, num_grid_points, concatenate_x_grid=True
     )
 
+    key_padding_mask = ~att_mask.squeeze(1)
+
     # Rearrange latents.
     z0_grid_flat, flat_to_grid_fn = flatten_grid(z0_grid)
     z0_grid_flat = einops.rearrange(z0_grid_flat, "b m e -> (b m) 1 e")
 
     # Finally! Do the MHCA operation.
-    z_grid = mhca(z0_grid_flat, joint_grid, mask=att_mask)
+    z_out = z0_grid_flat
+    for layer in mhca:
+        z_out = layer(z_out, joint_grid, key_padding_mask=key_padding_mask)
+    z_grid = z_out
 
     # Reshape output.
     z_grid = einops.rearrange(z_grid, "(b s) 1 e -> b s e", b=x.shape[0])
@@ -464,7 +549,7 @@ def mhca_to_grid(
     return z_grid
 
 class PseudoTokenGridEncoder(nn.Module):
-    def __init__(self, d_model=128, num_heads=4, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None):
+    def __init__(self, d_model=128, num_heads=8, num_layers=3, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None):
         super().__init__()
 
         if grid_shape is None:
@@ -478,8 +563,9 @@ class PseudoTokenGridEncoder(nn.Module):
         self.grid_shape = tuple(grid_shape) if grid_shape is not None else None
         self.coarsen_fn = coarsen_fn
 
-        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=8, batch_first=True)
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+        self.transformer_encoder = nn.ModuleList([
+            MHCALayer(d_model, num_heads) for _ in range(num_layers)
+        ])
 
     def forward(
         self,
@@ -491,37 +577,41 @@ class PseudoTokenGridEncoder(nn.Module):
 
         # Check whether to coarsen grid.
         if self.grid_shape is not None:
-            # Move grid data to off the grid.
-            x = torch.cat((x, flatten_grid(x_grid)[0]), dim=1)
-            z = torch.cat((z, flatten_grid(z_grid)[0]), dim=1)
-
-            x_grid = self.coarsen_fn(
-                x_grid,
-                output_grid=self.grid_shape,
-            )
-            z_grid = None
-
-        grid_shape = x_grid.shape[1:-1]
-        grid_str = " ".join([f"n{i}" for i in range(len(grid_shape))])
-        grid_pattern = grid_str + " e"
-        grid_vars = {f"n{i}": dim for i, dim in enumerate(grid_shape)}
-
-        if self.grid_shape is not None:
-            assert self.grid_shape == grid_shape, "Grid shape mismatch."
-
-            z0_grid = einops.repeat(
+            # 不要concat原始grid到off-grid！
+            # 而是：先coarsen原始grid的tokens作为初始pseudo-token值
+            
+            # Coarsen坐标grid → (B, 32, 64, 3)
+            x_grid = self.coarsen_fn(x_grid, output_grid=self.grid_shape)
+            
+            # Coarsen z_grid作为pseudo-token的初始值 → (B, 32, 64, D)
+            if z_grid is not None:
+                z0_grid = self.coarsen_fn(z_grid, output_grid=self.grid_shape)
+            else:
+                z0_grid = einops.repeat(
+                    self.latent,
+                    "n0 n1 e -> b n0 n1 e",
+                    b=x.shape[0],
+                )
+            
+            # 加上learnable latent (残差连接)
+            z0_grid = z0_grid + einops.repeat(
                 self.latent,
-                grid_pattern + " -> b " + grid_pattern,
+                "n0 n1 e -> b n0 n1 e",
                 b=x.shape[0],
             )
         else:
+            grid_shape = x_grid.shape[1:-1]
+            grid_str = " ".join([f"n{i}" for i in range(len(grid_shape))])
+            grid_pattern = grid_str + " e"
+            grid_vars = {f"n{i}": dim for i, dim in enumerate(grid_shape)}
             z0_grid = einops.repeat(
                 self.latent, "e -> b " + grid_pattern, b=x.shape[0], **grid_vars
             )
+            if z_grid is None:
+                z_grid = z0_grid
 
-        if z_grid is None:
-            z_grid = z0_grid
-
+        # 现在 x 只有off-grid点（几百个chamber站点），不是20万个
+        # mhca_to_grid: 每个coarsened grid token attend最近的off-grid点
         z_grid = mhca_to_grid(x, z, x_grid, z_grid, z0_grid, self.transformer_encoder)
 
         return x_grid, z_grid
@@ -531,21 +621,26 @@ class PseudoTokenTNP(nn.Module):
         super().__init__()
         # encoding: point-wise MLP model
         self.x_encoder = MLP(d_x, d_model)
-        self.y_encoder = MLP(d_y, d_model)
-        self.xy_encoder = MLP(1+ d_x + d_y, d_model)
+        self.y_encoder = MLP(d_y + 1, d_model)
+        self.xy_encoder = MLP(2 * d_model, d_model)
         # TODO:define gridded y's dim
         grid_dim_y = d_y
         self.y_grid_encoder = MLP(grid_dim_y, d_model)
-        self.xy_grid_encoder = MLP(d_x + grid_dim_y, d_model)
+        self.xy_grid_encoder = MLP(2 * d_model, d_model)
 
-        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=4)
+        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64),)
         
-        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=8, batch_first=True)
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+        self.MHSA_encoder = nn.ModuleList([
+            MHSALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
+        ])
+
+        self.mhca_layers = nn.ModuleList([
+            MHCALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
+        ])
         
         # an alternative is to use a transfomer decoder doing cross-attention with top-k (9) neighbors
-        self.decoder = MLP(d_model, 2 * d_y, layers=2)
-        # self.decoder = MHCAGridDecoder(self.transformer_encoder, top_k_ctot=9, roll_dims=(-1,))
+        self.output_head = MLP(d_model, 2 * d_y, hidden_dim=d_model, layers=2)
+        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=9, roll_dims=(-1,))
 
         self.likehood = HeteroscedasticNormalLikelihood()
 
@@ -554,6 +649,9 @@ class PseudoTokenTNP(nn.Module):
         
         # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
         # 1.1 x input encoding
+        # print("xc_off shape:", xc_off.shape)
+        # print("xt shape:", xt.shape)
+        # exit()
         x = torch.cat((xc_off, xt), dim=1)
         x_encoded = self.x_encoder(x)
         xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
@@ -577,14 +675,19 @@ class PseudoTokenTNP(nn.Module):
         # 2. encode off and gridded into xc, zc, perform cross attention to absorb off-grid into grid
         xc_grid, zc_grid = self.grid_encoder(xc_off, zc, xc_grid, zc_grid)
 
-        # 3. transformer encoder: do the MHCA and MHSA magic
-        zt = self.transformer_encoder(xc_grid, zc_grid, xt, zt)
+        # 3. transformer encoder: do the MHSA magic
+        # zt = self.MHSA_encoder(zc_grid)
+        zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
+        for layer in self.MHSA_encoder:
+            zc_grid_flat = layer(zc_grid_flat)
+        zc_grid = unflatten_fn(zc_grid_flat)
 
         # 4. decode to target locations
-        zt = zt[..., -xt.shape[-2] :, :]
-        yt_pred, sigma_pred = self.likehood(self.decoder(zt), xt)
+        # zt = zt[..., -xt.shape[-2] :, :]
+        zt = self.decoder(xc_grid, zc_grid, xt, zt)
+        distribution = self.likehood(self.output_head(zt))
         
-        return yt_pred, sigma_pred
+        return distribution
     
 class Likelihood(nn.Module):
     def forward(self, x: torch.Tensor) -> td.Distribution:
