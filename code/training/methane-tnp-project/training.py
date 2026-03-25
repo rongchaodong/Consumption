@@ -37,16 +37,60 @@ def train():
     # Data
     # =============================================
     print("Loading data...")
-    train_gen = MethaneTNPDataGenerator(
-        samples_per_epoch=samples_per_epoch,
-        batch_size=batch_size,
-        min_pc=min_pc,
-        max_pc=max_pc,
-        pt=pt,
-        chamber_dir="../../../data_processed/chamber/all/",
-        tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 3),
+
+    # =============================================
+    # 实验1: Temporal Extrapolation
+    # =============================================
+    train_gen_temporal = MethaneTNPDataGenerator(
+        samples_per_epoch=1024, batch_size=4,
+        year_range=(1979, 2014),   # 训练: 1979-2013
     )
+    test_gen_temporal = MethaneTNPDataGenerator(
+        samples_per_epoch=256, batch_size=4,
+        year_range=(2014, 2019),   # 测试: 2014-2018
+    )
+
+    # =============================================
+    # 实验2: Spatial Random Split
+    # =============================================
+    train_gen_spatial_rand = MethaneTNPDataGenerator(
+        samples_per_epoch=1024, batch_size=4,
+        spatial_split='random_train',
+        spatial_seed=42,
+        spatial_train_ratio=0.8,
+    )
+    test_gen_spatial_rand = MethaneTNPDataGenerator(
+        samples_per_epoch=256, batch_size=4,
+        spatial_split='random_test',
+        spatial_seed=42,           # 必须跟train一样的seed
+        spatial_train_ratio=0.8,
+    )
+
+    # =============================================
+    # 实验3: Spatial Regional Split (比如留出欧洲)
+    # =============================================
+    train_gen_spatial_region = MethaneTNPDataGenerator(
+        samples_per_epoch=1024, batch_size=4,
+        spatial_split='region_train',
+        test_region='europe',
+    )
+    test_gen_spatial_region = MethaneTNPDataGenerator(
+        samples_per_epoch=256, batch_size=4,
+        spatial_split='region_test',
+        test_region='europe',
+    )
+
+    # train_gen = MethaneTNPDataGenerator(
+    #     samples_per_epoch=samples_per_epoch,
+    #     batch_size=batch_size,
+    #     min_pc=min_pc,
+    #     max_pc=max_pc,
+    #     pt=pt,
+    #     chamber_dir="../../../data_processed/chamber/all/",
+    #     tem_dir="../../../data_processed/TEM/full/",
+    #     tem_input_vars=slice(0, 3),
+    # )
+    train_gen = train_gen_spatial_region
 
     # =============================================
     # Model

@@ -50,6 +50,13 @@ class MethaneTNPDataGenerator(IterableDataset):
         chamber_dir: str = "../../../data_processed/chamber/all/",
         tem_dir: str = "../../../data_processed/TEM/full/",
         tem_input_vars: slice = slice(0, 3),  # first 3 vars: time, lat, lon
+        # === Experiment split settings ===
+        year_range: tuple = (1979, 2019),       # TEM year range [start, end)
+        station_indices: np.ndarray = None,      # if provided, only use these station indices
+        spatial_split: str = None,               # 'random_train', 'random_test', 'region_train', 'region_test'
+        spatial_seed: int = 42,                  # seed for random spatial split
+        spatial_train_ratio: float = 0.8,        # ratio for random spatial split
+        test_region: str = None,                 # region name for regional split: 'europe', 'asia', 'north_america', etc.
     ):
         super().__init__()
 
@@ -85,11 +92,86 @@ class MethaneTNPDataGenerator(IterableDataset):
         print(f"Chamber data merged: {self.chamber_x.shape}, {self.chamber_y.shape}")
 
         # -------------------------------------------------------
+        # 1b. Filter chamber stations by spatial split
+        # -------------------------------------------------------
+        all_n_stations = self.chamber_x.shape[0]
+
+        # Get lat/lon for each station (first valid month)
+        station_lats = np.full(all_n_stations, np.nan)
+        station_lons = np.full(all_n_stations, np.nan)
+        for sid in range(all_n_stations):
+            for m in range(12):
+                if not np.isnan(self.chamber_x[sid, m, 1]):
+                    station_lats[sid] = self.chamber_x[sid, m, 1]
+                    station_lons[sid] = self.chamber_x[sid, m, 2]
+                    break
+
+        # Define region boundaries
+        regions = {
+            'north_america': ((15, 75), (-170, -50)),
+            'south_america': ((-60, 15), (-90, -30)),
+            'europe':        ((35, 72), (-15, 45)),
+            'africa':        ((-40, 38), (-20, 55)),
+            'asia':          ((0, 75), (45, 180)),
+            'oceania':       ((-50, 0), (100, 180)),
+        }
+
+        if spatial_split is not None:
+            if 'random' in spatial_split:
+                # Random 80/20 split with fixed seed
+                rng = np.random.RandomState(spatial_seed)
+                perm = rng.permutation(all_n_stations)
+                n_train = int(spatial_train_ratio * all_n_stations)
+                train_idx = np.sort(perm[:n_train])
+                test_idx = np.sort(perm[n_train:])
+
+                if spatial_split == 'random_train':
+                    keep_idx = train_idx
+                    print(f"Spatial random split: TRAIN {len(keep_idx)} stations")
+                else:
+                    keep_idx = test_idx
+                    print(f"Spatial random split: TEST {len(keep_idx)} stations")
+
+            elif 'region' in spatial_split:
+                assert test_region is not None, "Must specify test_region for regional split"
+                assert test_region in regions, f"Unknown region: {test_region}. Choose from {list(regions.keys())}"
+
+                lat_range, lon_range = regions[test_region]
+                in_region = (
+                    (station_lats >= lat_range[0]) & (station_lats <= lat_range[1]) &
+                    (station_lons >= lon_range[0]) & (station_lons <= lon_range[1])
+                )
+
+                if spatial_split == 'region_train':
+                    keep_idx = np.where(~in_region)[0]
+                    print(f"Regional split: TRAIN {len(keep_idx)} stations (excluding {test_region}: {in_region.sum()} stations)")
+                else:
+                    keep_idx = np.where(in_region)[0]
+                    print(f"Regional split: TEST {len(keep_idx)} stations (region: {test_region})")
+            else:
+                raise ValueError(f"Unknown spatial_split: {spatial_split}")
+
+            self.chamber_x = self.chamber_x[keep_idx]
+            self.chamber_y = self.chamber_y[keep_idx]
+
+        # If explicit station_indices provided, override
+        if station_indices is not None:
+            self.chamber_x = self.chamber_x[station_indices]
+            self.chamber_y = self.chamber_y[station_indices]
+            print(f"Using {len(station_indices)} specified station indices")
+
+        self.n_chamber = self.chamber_x.shape[0]
+        print(f"Final chamber stations: {self.n_chamber}")
+
+        # -------------------------------------------------------
         # 2. Load TEM data and reconstruct 2D regular grid
         # -------------------------------------------------------
+        self.year_start = year_range[0]
+        self.year_end = year_range[1]  # exclusive
+
         tem_inputs_raw = []
         tem_outputs_raw = []
-        for year in range(1979, 2019):
+        for year in range(self.year_start, self.year_end):
             xi = np.load(os.path.join(tem_dir, f"input_{year}.npy"))   # (N_grid, 12, V)
             yi = np.load(os.path.join(tem_dir, f"output_{year}.npy"))  # (N_grid, 12)
             tem_inputs_raw.append(xi)
@@ -185,7 +267,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.tem_y_mean = tem_y_valid.mean().astype(np.float32)
         self.tem_y_std = (tem_y_valid.std() + 1e-8).astype(np.float32)
 
-        print(f"Normalisation stats computed.")
+        print(f"Normalization stats computed.")
         print(f"  TEM x mean: {self.tem_x_mean}, std: {self.tem_x_std}")
         print(f"  TEM y mean: {self.tem_y_mean:.4f}, std: {self.tem_y_std:.4f}")
 
@@ -408,16 +490,44 @@ if __name__ == "__main__":
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
         tem_input_vars=slice(0, 3),
+        year_range=(1979, 2019),
     )
 
-    for i, batch in enumerate(gen):
-        print(f"Batch {i}:")
-        print(f"  xc_grid:    {batch.xc_grid.shape}")    # (B, 278, 718, 3)
-        print(f"  yc_grid:    {batch.yc_grid.shape}")    # (B, 278, 718, 1)
-        print(f"  grid_mask:  {batch.grid_mask.shape}")   # (B, 278, 718)
-        print(f"  xc (off):   {batch.xc.shape}")
-        print(f"  yc (off):   {batch.yc.shape}")
-        print(f"  xt:         {batch.xt.shape}")
-        print(f"  yt:         {batch.yt.shape}")
-        if i >= 1:
-            break
+    import numpy as np
+    import matplotlib.pyplot as plt
+    # 取所有站点的lat/lon（用第一个有效月份）
+    lats = []
+    lons = []
+    for sid in range(gen.n_chamber):
+        for m in range(12):
+            if not np.isnan(gen.chamber_x[sid, m, 1]):
+                lats.append(gen.chamber_x[sid, m, 1])
+                lons.append(gen.chamber_x[sid, m, 2])
+                break
+
+    lats = np.array(lats)
+    lons = np.array(lons)
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+    ax.scatter(lons, lats, s=5, alpha=0.6)
+    ax.set_xlabel('Longitude')
+    ax.set_ylabel('Latitude')
+    ax.set_title(f'Chamber Station Distribution ({len(lats)} stations)')
+    ax.grid(True, alpha=0.3)
+
+    # 标注各区域站点数量
+    for name, lat_range, lon_range in [
+        ('North America', (15, 75), (-170, -50)),
+        ('South America', (-60, 15), (-90, -30)),
+        ('Europe', (35, 72), (-15, 45)),
+        ('Africa', (-40, 38), (-20, 55)),
+        ('Asia', (0, 75), (45, 180)),
+        ('Oceania', (-50, 0), (100, 180)),
+    ]:
+        mask = (lats >= lat_range[0]) & (lats <= lat_range[1]) & \
+            (lons >= lon_range[0]) & (lons <= lon_range[1])
+        print(f"{name}: {mask.sum()} stations")
+
+    plt.tight_layout()
+    plt.savefig('station_distribution.png', dpi=150)
+    plt.show()
