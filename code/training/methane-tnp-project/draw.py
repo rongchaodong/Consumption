@@ -241,10 +241,10 @@ def plot_overall_scatter(all_pred, all_true, r2, nrmse, save_path):
 # Main evaluation entry points
 # ============================================================
 
-def eval_temporal(checkpoint_path="./checkpoints/best_model.pt"):
+def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     """Temporal extrapolation: train 1979-2013, test 2014-2018"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./figures/temporal_extrapolation"
+    save_dir = "./figures/temporal_extrapolation_allvars"
     os.makedirs(save_dir, exist_ok=True)
 
     # 加载完整数据 (需要2014-2018的TEM)
@@ -252,11 +252,11 @@ def eval_temporal(checkpoint_path="./checkpoints/best_model.pt"):
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 3),
+        tem_input_vars=slice(0, 22),
         year_range=(1979, 2019),  # 加载完整TEM用于评估
     )
 
-    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
 
     print("=== Temporal Extrapolation: Test on 2014-2018 ===")
@@ -320,7 +320,7 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
     """Spatial random split: train 80% stations, test 20% stations.
        Context = train stations only, target = test stations."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./figures/spatial_random"
+    save_dir = "./figures/spatial_random_allvars"
     os.makedirs(save_dir, exist_ok=True)
 
     # 加载全部数据
@@ -328,11 +328,11 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 3),
+        tem_input_vars=slice(0, 22),
         year_range=(1979, 2019),
     )
 
-    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
     # 用同一个seed做split
@@ -434,8 +434,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    # 选择要跑的评估:
-    # eval_temporal("./checkpoints/best_model.pt")
-    # eval_all_stations("./checkpoints/best_model.pt")
-    # eval_spatial_random("./checkpoints/best_model.pt")
-    eval_spatial_region("./checkpoints/best_model.pt", test_region='europe')
+    # eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
+    # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
+    eval_spatial_random("./checkpoints/best_TNP_model_spatial_random.pt")
+    # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region.pt", test_region='europe')

@@ -1,11 +1,17 @@
+import argparse
 import torch
 import time
 import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP 
+import logging
 
+parser = argparse.ArgumentParser(description="training model")
+parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
+parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, transformer")
+args = parser.parse_args()
 
-def train():
+def train(logger: logging.Logger, scenario: str = 'temporal'):
     # =============================================
     # Config
     # =============================================
@@ -20,7 +26,7 @@ def train():
     pt = 1.0
 
     # Model
-    d_x = 3           # (time, lat, lon) shared
+    d_x = 22           # (time, lat, lon) shared
     d_y = 1
     d_model = 128
     coarse_grid_shape = (32, 64)
@@ -29,7 +35,7 @@ def train():
     num_epochs = 200
     lr = 5e-4
     grad_clip = 0.5
-    log_interval = 5
+    log_interval = 10
     save_dir = "./checkpoints"
     os.makedirs(save_dir, exist_ok=True)
 
@@ -39,58 +45,54 @@ def train():
     print("Loading data...")
 
     # =============================================
-    # 实验1: Temporal Extrapolation
+    # Temporal Extrapolation
     # =============================================
-    train_gen_temporal = MethaneTNPDataGenerator(
-        samples_per_epoch=1024, batch_size=4,
-        year_range=(1979, 2014),   # 训练: 1979-2013
-    )
-    test_gen_temporal = MethaneTNPDataGenerator(
-        samples_per_epoch=256, batch_size=4,
-        year_range=(2014, 2019),   # 测试: 2014-2018
-    )
+    if scenario == 'temporal':
+        training_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=1024, batch_size=4,
+            year_range=(1979, 2014),   # 训练: 1979-2013
+            tem_input_vars=slice(0, 22)
+        )
+        testing_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            year_range=(2014, 2019),   # 测试: 2014-2018
+            tem_input_vars=slice(0, 22)
+        )
+    elif scenario == 'spatial_random':
+        # =============================================
+        # Spatial Random Split
+        # =============================================
+        training_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=1024, batch_size=4,
+            spatial_split='random_train',
+            spatial_seed=42,
+            spatial_train_ratio=0.8,
+            tem_input_vars=slice(0, 22),
+        )
+        testing_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            spatial_split='random_test',
+            spatial_seed=42,
+            tem_input_vars=slice(0, 22),
+            spatial_train_ratio=0.8,
+        )
+    elif scenario == 'spatial_region':
+        # =============================================
+        # Spatial Regional Split 
+        # =============================================
+        training_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=1024, batch_size=4,
+            spatial_split='region_train',
+            test_region='europe',
+        )
+        testing_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            spatial_split='region_test',
+            test_region='europe',
+        )
 
-    # =============================================
-    # 实验2: Spatial Random Split
-    # =============================================
-    train_gen_spatial_rand = MethaneTNPDataGenerator(
-        samples_per_epoch=1024, batch_size=4,
-        spatial_split='random_train',
-        spatial_seed=42,
-        spatial_train_ratio=0.8,
-    )
-    test_gen_spatial_rand = MethaneTNPDataGenerator(
-        samples_per_epoch=256, batch_size=4,
-        spatial_split='random_test',
-        spatial_seed=42,           # 必须跟train一样的seed
-        spatial_train_ratio=0.8,
-    )
-
-    # =============================================
-    # 实验3: Spatial Regional Split (比如留出欧洲)
-    # =============================================
-    train_gen_spatial_region = MethaneTNPDataGenerator(
-        samples_per_epoch=1024, batch_size=4,
-        spatial_split='region_train',
-        test_region='europe',
-    )
-    test_gen_spatial_region = MethaneTNPDataGenerator(
-        samples_per_epoch=256, batch_size=4,
-        spatial_split='region_test',
-        test_region='europe',
-    )
-
-    # train_gen = MethaneTNPDataGenerator(
-    #     samples_per_epoch=samples_per_epoch,
-    #     batch_size=batch_size,
-    #     min_pc=min_pc,
-    #     max_pc=max_pc,
-    #     pt=pt,
-    #     chamber_dir="../../../data_processed/chamber/all/",
-    #     tem_dir="../../../data_processed/TEM/full/",
-    #     tem_input_vars=slice(0, 3),
-    # )
-    train_gen = train_gen_spatial_region
+    train_gen = training_generator
+    test_gen = testing_generator
 
     # =============================================
     # Model
@@ -103,6 +105,7 @@ def train():
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters: {num_params / 1e6:.2f}M")
+    logger.info(f"Model parameters: {num_params / 1e6:.2f}M")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
 
@@ -111,6 +114,8 @@ def train():
     # =============================================
     # Training loop
     # =============================================
+    print("Starting training...")
+    logger.info("Starting training...")
     best_loss = float("inf")
 
     for epoch in range(1, num_epochs + 1):
@@ -123,17 +128,12 @@ def train():
             # --- Move to device ---
             xc_grid = batch.xc_grid.to(device)   # (B, 278, 718, 3)
             yc_grid = batch.yc_grid.to(device)   # (B, 278, 718, 1)
-            xc_off = batch.xc.to(device)          # (B, max_Nc, V)
+            xc_off = batch.xc.to(device)          # (B, max_Nc, 3)
             yc_off = batch.yc.to(device)           # (B, max_Nc, 1)
-            xt = batch.xt.to(device)               # (B, max_Nt, V)
+            xt = batch.xt.to(device)               # (B, max_Nt, 3)
             yt = batch.yt.to(device)               # (B, max_Nt, 1)
 
-            # --- Padding mask for off-grid (padded positions are all zeros) ---
-            off_padding_mask = (xc_off.abs().sum(dim=-1) == 0)   # (B, max_Nc), True=padding
-            target_padding_mask = (xt.abs().sum(dim=-1) == 0)     # (B, max_Nt), True=padding
-
             # --- Forward ---
-            # model.forward 现在返回 td.Normal distribution
             with torch.amp.autocast('cuda'):
                 dist = model(
                     xc_grid=xc_grid,
@@ -175,23 +175,52 @@ def train():
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
+        logger.info(
+                f"Epoch {epoch:4d}/{num_epochs} | "
+                f"NLL: {avg_loss:.4f} | "
+                f"Time: {elapsed:.1f}s | "
+                f"Batches: {epoch_batches}"
+            )
 
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, "best_model.pt"))
-
-        # Periodic save
-        if epoch % 50 == 0:
-            torch.save({
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "loss": avg_loss,
-            }, os.path.join(save_dir, f"checkpoint_epoch{epoch}.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
+    logger.info(f"Training complete. Best NLL: {best_loss:.4f}")
+
+    # =============================================
+    # Evaluation on test set
+    # =============================================
+    # print("Evaluating on test set...")
+    # logger.info("Evaluating on test set...")
+    # model.eval()
+    # if scenario == 'temporal':
+    #     eval_temporal(model, test_gen, device, logger)
+    # elif scenario == 'spatial_random':
+    #     eval_spatial_random(model, test_gen, device, logger)
+    # elif scenario == 'spatial_region':
+    #     eval_spatial_region(model, test_gen, device, logger)
+    # logger.info("Evaluation complete.")
 
 
 if __name__ == "__main__":
-    train()
+    os.makedirs("./logs", exist_ok=True)
+    
+    scenario = args.task
+    logging.basicConfig(
+        filename=f"logs/{args.model}_{scenario}.log" if scenario else "logs/training-unknown.log", 
+        filemode="a",
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        level=logging.INFO 
+    )
+    logger = logging.getLogger()
+    model = args.model
+    if model == 'TNP':
+        logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
+        train(logger=logger, scenario=scenario)
+    elif model in ('LSTM', 'Transformer'):
+        from train_baseline import train_baseline
+        logger.info(f"Training {model} on {scenario} scenario")
+        train_baseline(logger=logger, scenario=scenario, model_name=model)
