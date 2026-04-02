@@ -10,6 +10,7 @@ from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
 from dataset import TEMTemporalDataset, MeMoTemporalDataset, FluxnetBaselineDataset, ChamberBaselineDataset, ChamberAllDataset
+from alpha_earth import LSTM_AlphaEarth_v2
 
 
 config = Config()
@@ -56,7 +57,8 @@ elif args.model == 'pslstm':
     model = P_sLSTM(config).to(config.device)
 elif args.model == 'duet':
     model = DUET(config).to(config.device)
-
+elif args.model == 'lstm_alphaearth':
+    model = LSTM_AlphaEarth_v2(config).to(config.device)
 if args.model == 'hierarchy' and args.data_type == "random" and not args.simulated:
     print("cannot train hierarchy model in random dataset!")
     exit(-1)
@@ -81,13 +83,14 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         logger.info(f'Epoch {epoch}: Training start.')
         running_loss = 0.0
         model.train()
-        for batch_X, batch_y in train_dataloader:
+        for batch_X, pixel_emb, batch_y in train_dataloader:
             batch_X = batch_X.to(config.device)
+            pixel_emb = pixel_emb.to(config.device)
             batch_y = batch_y.to(config.device)
             if torch.isnan(batch_X).any():
                 continue
             # print("batch_X shape:", batch_X.shape)
-            _, prediction = model(batch_X)
+            _, prediction = model(batch_X, pixel_emb)
             # print("prediction shape:", prediction.shape)
             # exit()
 
@@ -116,10 +119,11 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         all_predictions = []
         all_targets = []
         with torch.no_grad():
-            for batch_X, batch_y in test_dataloader:
+            for batch_X, pixel_emb, batch_y in test_dataloader:
                 batch_X = batch_X.to(config.device)
+                pixel_emb = pixel_emb.to(config.device)
                 batch_y = batch_y.to(config.device)
-                _, prediction = model(batch_X)
+                _, prediction = model(batch_X, pixel_emb)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))
 

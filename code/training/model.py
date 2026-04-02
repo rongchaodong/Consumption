@@ -24,11 +24,39 @@ class LSTM(nn.Module):
         )
         self.fc = nn.Linear(configs.hidden_size, configs.output_size)
     
-    def forward(self, x):
+    def forward(self, x, pixel_emb=None):
         out, _ = self.lstm(x)  
         final_out = self.head(out)
         # final_out = self.fc(out)  
-        return out, final_out.squeeze()
+        return out, final_out.squeeze(-1)
+
+class LSTM_AlphaEarth(nn.Module):
+    def __init__(self, configs):
+        super(LSTM_AlphaEarth, self).__init__()
+        self.configs = configs
+        self.hidden_size = configs.hidden_size
+        self.num_layers = configs.num_layers
+        self.lstm = nn.LSTM(configs.hidden_size, configs.hidden_size, num_layers=3, batch_first=True)
+
+
+        self.encoder = nn.Sequential( 
+            nn.Linear(configs.input_size + 64, configs.hidden_size * 2),
+            nn.GELU(),
+            nn.Linear(configs.hidden_size * 2, configs.hidden_size)
+        )
+        self.head = nn.Sequential(
+            nn.Linear(configs.hidden_size, configs.hidden_size // 4),
+            nn.GELU(),
+            nn.Linear(configs.hidden_size // 4, configs.output_size)
+        )
+        self.fc = nn.Linear(configs.hidden_size, configs.output_size)
+    
+    def forward(self, x):
+        x = self.encoder(x)
+        out, _ = self.lstm(x)  
+        final_out = self.head(out)
+        # final_out = self.fc(out)  
+        return out, final_out.squeeze(-1)
     
 class EALSTM(nn.Module):
     def __init__(self, configs):

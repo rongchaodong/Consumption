@@ -1,7 +1,7 @@
 import torch
 
 class Config:
-    def __init__(self, batch_size=128, enc_in=19, n_hidden=32, interpolation=False):
+    def __init__(self, batch_size=128, enc_in=19, n_hidden=128, interpolation=False):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.batch_size = batch_size
         self.interpolation = interpolation
