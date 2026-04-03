@@ -16,7 +16,8 @@ def time_feature_to_year_month(time_val):
 
 
 def predict_all_stations(model, gen, device, year_filter=None,
-                         target_station_ids=None, context_station_ids=None):
+                         target_station_ids=None, context_station_ids=None,
+                         no_context=False):
     """
     对所有站点（或指定年份范围的站点）做逐站点12月预测。
     
@@ -27,6 +28,7 @@ def predict_all_stations(model, gen, device, year_filter=None,
         year_filter: (min_year, max_year) tuple, 只评估该范围内的站点。None=全部
         target_station_ids: 只评估这些站点作为target。None=全部
         context_station_ids: 只用这些站点作为context。None=除target外全部
+        no_context: 如果True，不使用任何off-grid context（只用TEM grid）
     
     Returns:
         results: list of dict, 每个站点一个dict包含预测、真实值、指标等
@@ -108,18 +110,23 @@ def predict_all_stations(model, gen, device, year_filter=None,
             cy = gen._norm_chamber_y(chamber_y_month)
 
             # Context: use specified context stations, or all other stations
-            other_mask = torch.ones(n_stations, dtype=torch.bool)
-            other_mask[sid] = False
-            if context_station_ids is not None:
-                ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
-                ctx_mask[context_station_ids] = True
-                ctx_mask[sid] = False  # 永远不能把target自己放进context
-                context_mask = ctx_mask & torch.as_tensor(valid_all)
+            if no_context:
+                # No off-grid context: only TEM grid information
+                xc_off = torch.zeros(1, 0, cx.shape[-1]).to(device)
+                yc_off = torch.zeros(1, 0, 1).to(device)
             else:
-                context_mask = other_mask & torch.as_tensor(valid_all)
+                other_mask = torch.ones(n_stations, dtype=torch.bool)
+                other_mask[sid] = False
+                if context_station_ids is not None:
+                    ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
+                    ctx_mask[context_station_ids] = True
+                    ctx_mask[sid] = False  # 永远不能把target自己放进context
+                    context_mask = ctx_mask & torch.as_tensor(valid_all)
+                else:
+                    context_mask = other_mask & torch.as_tensor(valid_all)
 
-            xc_off = cx[context_mask].unsqueeze(0).to(device)
-            yc_off = cy[context_mask].unsqueeze(-1).unsqueeze(0).to(device)
+                xc_off = cx[context_mask].unsqueeze(0).to(device)
+                yc_off = cy[context_mask].unsqueeze(-1).unsqueeze(0).to(device)
 
             xt = cx[sid:sid + 1].unsqueeze(0).to(device)
             yt_true_norm = cy[sid].item()
@@ -219,7 +226,7 @@ def plot_station(result, save_dir):
     plt.close()
 
 
-def plot_overall_scatter(all_pred, all_true, r2, nrmse, save_path):
+def plot_overall_scatter(all_pred, all_true, r2, rmse, save_path):
     """画overall scatter图"""
     fig, ax = plt.subplots(figsize=(7, 7))
     ax.scatter(all_true, all_pred, alpha=0.3, s=10, c='steelblue')
@@ -228,7 +235,7 @@ def plot_overall_scatter(all_pred, all_true, r2, nrmse, save_path):
     ax.plot([vmin, vmax], [vmin, vmax], 'r--', linewidth=2, label='1:1 line')
     ax.set_xlabel('Ground Truth', fontsize=13)
     ax.set_ylabel('Predicted', fontsize=13)
-    ax.set_title(f'R²={r2:.4f}, NRMSE={nrmse:.4f}', fontsize=14)
+    ax.set_title(f'R²={r2:.4f}, RMSE={rmse:.4f}', fontsize=14)
     ax.legend(fontsize=12)
     ax.set_aspect('equal')
     ax.grid(True, alpha=0.3)
@@ -261,23 +268,31 @@ def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
 
     print("=== Temporal Extrapolation: Test on 2014-2018 ===")
     results, all_pred, all_true = predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018)
+        model, gen, device, year_filter=(2014, 2018), no_context=False
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
-    print(f"Overall NRMSE: {nrmse:.4f}")
+
+    print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
+    results, all_pred, all_true = predict_all_stations(
+        model, gen, device, year_filter=(2014, 2018), no_context=True
+    )
+
+    r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
+    print(f"\nOverall R²: {r2:.4f}")
+    print(f"Overall RMSE: {rmse:.4f}")
 
     # 画每个站点的图
-    for res in results:
-        if not np.isnan(res['r2']):
-            plot_station(res, save_dir)
+    # for res in results:
+    #     if not np.isnan(res['r2']):
+    #         plot_station(res, save_dir)
 
-    # 画overall scatter
-    plot_overall_scatter(all_pred, all_true, r2, nrmse,
-                         os.path.join(save_dir, 'overall_scatter.png'))
-    print(f"Figures saved to {save_dir}/")
+    # # 画overall scatter
+    # plot_overall_scatter(all_pred, all_true, r2, rmse,
+    #                      os.path.join(save_dir, 'overall_scatter.png'))
+    # print(f"Figures saved to {save_dir}/")
 
 
 def eval_all_stations(checkpoint_path="./checkpoints/best_model.pt"):
@@ -311,7 +326,7 @@ def eval_all_stations(checkpoint_path="./checkpoints/best_model.pt"):
         if not np.isnan(res['r2']):
             plot_station(res, save_dir)
 
-    plot_overall_scatter(all_pred, all_true, r2, nrmse,
+    plot_overall_scatter(all_pred, all_true, r2, rmse,
                          os.path.join(save_dir, 'overall_scatter.png'))
     print(f"Figures saved to {save_dir}/")
 
@@ -354,13 +369,12 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
-    print(f"Overall NRMSE: {nrmse:.4f}")
 
     for res in results:
         if not np.isnan(res['r2']):
             plot_station(res, save_dir)
 
-    plot_overall_scatter(all_pred, all_true, r2, nrmse,
+    plot_overall_scatter(all_pred, all_true, r2, rmse,
                          os.path.join(save_dir, 'overall_scatter.png'))
     print(f"Figures saved to {save_dir}/")
 
@@ -423,18 +437,17 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
-    print(f"Overall NRMSE: {nrmse:.4f}")
 
     for res in results:
         if not np.isnan(res['r2']):
             plot_station(res, save_dir)
 
-    plot_overall_scatter(all_pred, all_true, r2, nrmse,
+    plot_overall_scatter(all_pred, all_true, r2, rmse,
                          os.path.join(save_dir, 'overall_scatter.png'))
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    # eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
+    eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
     # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random.pt")
-    eval_spatial_region("./checkpoints/best_TNP_model_spatial_region.pt", test_region='europe')
+    # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region.pt", test_region='europe')

@@ -610,6 +610,9 @@ class PseudoTokenGridEncoder(nn.Module):
             if z_grid is None:
                 z_grid = z0_grid
 
+        if x.shape[1] == 0:
+            # for inference when there are no off-grid points, skip MHCA and return initial grid tokens
+            return x_grid, z0_grid
         # 现在 x 只有off-grid点（几百个chamber站点），不是20万个
         # mhca_to_grid: 每个coarsened grid token attend最近的off-grid点
         z_grid = mhca_to_grid(x, z, x_grid, z_grid, z0_grid, self.transformer_encoder)
