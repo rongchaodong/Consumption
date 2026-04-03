@@ -8,6 +8,8 @@ class TemporalEmbeddingInfiller(nn.Module):
         self.year_offset = year_range[0]
         self.cross_attn = nn.MultiheadAttention(emb_dim, n_heads, batch_first=True)
         self.norm = nn.LayerNorm(emb_dim)
+
+        # get 17-25 year embedding
         
     def forward(self, target_years, known_years, known_embs):
         """
@@ -24,28 +26,6 @@ class TemporalEmbeddingInfiller(nn.Module):
         out, attn_weights = self.cross_attn(q, kv, known_embs)  # value还是原始embedding
         return self.norm(out.squeeze(1))  # [B, 64]
 
-
-class SpatialAttentionPooling(nn.Module):
-    def __init__(self, emb_dim=64, n_heads=4):
-        super().__init__()
-        # 可学习的"chamber query"——代表chamber想关注什么
-        self.chamber_query = nn.Parameter(torch.randn(1, 1, emb_dim))
-        self.cross_attn = nn.MultiheadAttention(emb_dim, n_heads, batch_first=True)
-        self.pos_encoder = nn.Linear(2, emb_dim)  # 像素相对位置编码
-        self.norm = nn.LayerNorm(emb_dim)
-        
-    def forward(self, pixel_embs, pixel_positions):
-        """
-        pixel_embs: [B, N_pixels, 64] — 网格内所有像素的embedding
-        pixel_positions: [B, N_pixels, 2] — 每个像素相对于chamber中心的(dx, dy)
-        """
-        B = pixel_embs.shape[0]
-        pos_enc = self.pos_encoder(pixel_positions)  # [B, N, D]
-        kv = pixel_embs + pos_enc  # 融合位置信息
-        
-        q = self.chamber_query.expand(B, -1, -1)  # [B, 1, D]
-        out, attn_weights = self.cross_attn(q, kv, pixel_embs)
-        return self.norm(out.squeeze(1)), attn_weights  # [B, 64], [B, 1, N]
 
 
 class LSTM_AlphaEarth_v2(nn.Module):
@@ -73,12 +53,29 @@ class LSTM_AlphaEarth_v2(nn.Module):
         )
 
         self.query_proj = nn.Linear(configs.input_size + emb_dim, emb_dim)
+        self.year_infiller = nn.MultiheadAttention(emb_dim, num_heads=8, batch_first=True)
+        self.year_norm = nn.LayerNorm(emb_dim)
     
-    def forward(self, x_features, pixel_embs):
+    def forward(self, x_features, pixel_embs, all_years_embs, flag=torch.tensor([False])):
         """
         x_features: [B, T, input_size]
         pixel_embs: [B, 9, 64]
+        all_years_embs: [B, 8, 9, 64]
+        flag: [B] - indicates which samples have missing year embeddings
         """
+        if flag.any():
+            sub_pixel_embs = pixel_embs[flag]  # [B_sub, 9, 64]
+            sub_all_years_embs = all_years_embs[flag]  # [B_sub, 8, 9, 64]
+            M, K, N, D = sub_all_years_embs.shape  # [B, 8, 9, 64]
+
+            query = sub_pixel_embs.reshape(M * N, 1, D)  # [B_sub*9, 1, 64]
+            kv = sub_all_years_embs.permute(0, 2, 1, 3).reshape(M * N, K, D)  # [B_sub*9, 8, 64]
+            sub_pixel_embs, yearly_attn_weight = self.year_infiller(query, kv, kv)  # [B_sub*9, 64]
+            sub_pixel_embs = sub_pixel_embs.reshape(M, N, D)  # [B_sub, 9, 64]
+            sub_pixel_embs = self.year_norm(sub_pixel_embs)
+            pixel_embs[flag] = sub_pixel_embs
+
+
         if self.use_spatial_attn:
             center_emb = pixel_embs[:, 4, :]  # [B, 64]
             env_feat = x_features.mean(dim=1)  # [B, input_size]

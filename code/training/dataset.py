@@ -1,3 +1,4 @@
+from check_shapes import check_shape
 from torch.utils.data import Dataset
 import numpy as np
 import torch
@@ -745,22 +746,38 @@ class ChamberAllDataset(Dataset):
         
         n_pixels = self.grid_size * self.grid_size
         
+        flag = False
         if (site_key, year) in self.pixel_emb_dict:
             pixel_embs = self.pixel_emb_dict[(site_key, year)]
         elif site_key in self.site_mean_emb:
             pixel_embs = self.site_mean_emb[site_key]
+            flag = True
         else:
-            closest = self._find_closest_site(site_key)
-            if (closest, year) in self.pixel_emb_dict:
-                pixel_embs = self.pixel_emb_dict[(closest, year)]
-            elif closest in self.site_mean_emb:
-                pixel_embs = self.site_mean_emb[closest]
+            site_key = self._find_closest_site(site_key)
+            if (site_key, year) in self.pixel_emb_dict:
+                pixel_embs = self.pixel_emb_dict[(site_key, year)]
+            elif site_key in self.site_mean_emb:
+                pixel_embs = self.site_mean_emb[site_key]
+                flag = True
             else:
                 raise ValueError(f"No pixel embedding found for site: {site_key}, year: {year}, even after fallback.")
         
+        if flag:
+            # assemble embs from 2017-2025, shape (8, 9, 64)
+            embs_list = []
+            for y in range(2017, 2025):
+                if (site_key, y) in self.pixel_emb_dict:
+                    embs_list.append(self.pixel_emb_dict[(site_key, y)])
+            
+            all_years_embs = np.stack(embs_list)
+            assert all_years_embs.shape[0] == 8, f"Expected 8 years of embeddings, got {all_years_embs.shape[0]}"
+        else: # dummy with 0s
+            all_years_embs = np.zeros((8, n_pixels, 64), dtype=np.float32)  # shape (8, 9, 64)
         pixel_embs = torch.tensor(pixel_embs, dtype=torch.float32)  # [9, 64]
+        all_years_embs = torch.tensor(all_years_embs, dtype=torch.float32)  # [8, 9, 64]
+        flag = torch.tensor(flag, dtype=torch.bool)
         
         x_normalized = (x_raw - self.mean_vals) / self.std_vals
         x_features = x_normalized[:, 3:]
         
-        return x_features, pixel_embs, y_raw
+        return x_features, pixel_embs, all_years_embs, flag, y_raw
