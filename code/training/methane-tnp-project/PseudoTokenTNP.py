@@ -617,10 +617,14 @@ class PseudoTokenGridEncoder(nn.Module):
         return x_grid, z_grid
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True):
         super().__init__()
         # encoding: point-wise MLP model
-        self.x_encoder = MLP(d_x, d_model)
+        if use_spatiotemporal_embedding:
+            from MLPs import SpatioTemporalEmbedding
+            self.x_encoder = SpatioTemporalEmbedding(d_model=d_model)
+        else:
+            self.x_encoder = MLP(d_x, d_model)
         self.y_encoder = MLP(d_y + 1, d_model)
         self.xy_encoder = MLP(2 * d_model, d_model)
         # TODO:define gridded y's dim
