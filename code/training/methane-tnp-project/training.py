@@ -84,11 +84,13 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
             samples_per_epoch=1024, batch_size=4,
             spatial_split='region_train',
             test_region='europe',
+            tem_input_vars=slice(0, 22),
         )
         testing_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=4,
             spatial_split='region_test',
             test_region='europe',
+            tem_input_vars=slice(0, 22),
         )
 
     train_gen = training_generator

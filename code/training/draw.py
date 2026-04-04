@@ -3,8 +3,9 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
+from alpha_earth import LSTM_AlphaEarth_v2
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
-from dataset import ChamberInterpolationDataset, FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset
+from dataset import ChamberInterpolationDataset, FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset, ChamberAllDataset
 from learnable_hierarchical import LearnableHierarchicalWrapper
 import geopandas as gpd
 
@@ -245,92 +246,106 @@ def compare_models_draw(simulated: bool, index: int = 0):
     plt.close()
 
 
-def draw_all_chamber_plots(model_key: str):
-    if model_key == "chamnet":
-        path = f'../model_save/learnable_hierarchical/base_chamber.pth'
-        test_dataset = ChamberHierarchicalDataset(config, mode='test')
-        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+def draw_all_chamber_plots(model_keys: list):
+    all_model_predictions = {}  # model_key -> predictions_list
+    
+    for model_key in model_keys:
+        if model_key == "CHAM-net":
+            path = f'../model_save/learnable_hierarchical/base_chamber.pth'
+            test_dataset = ChamberHierarchicalDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            train_dataset = ChamberHierarchicalDataset(config, mode='train')
+            train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+            model = LearnableHierarchicalWrapper(
+                input_dim=config.input_size,  
+                annual_hidden_dim=16,
+                daily_hidden_dim=8,
+                output_dim=config.output_size,
+                inner_loss_weight=1.0,
+                enable_contrastive=False,
+                dataset=test_dataset).to(config.device)
+            model.load_state_dict(torch.load(path, weights_only=True))
+        elif model_key == "LSTM":
+            path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
+            model = LSTM(config).to(config.device)
+            model.load_state_dict(torch.load(path, weights_only=True))
+            test_dataset = ChamberAllDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            train_dataset = ChamberAllDataset(config, mode='train')
+            train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+        elif model_key == "lstm_alphaearth":
+            path = f'../model_save/lstm_alphaearth/{args.dataset}_base_obs.pth'
+            model = LSTM_AlphaEarth_v2(config).to(config.device)
+            model.load_state_dict(torch.load(path, weights_only=True))
+            test_dataset = ChamberAllDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            train_dataset = ChamberAllDataset(config, mode='train')
+            train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+        test_dataset.mean_vals = train_dataset.mean_vals
+        test_dataset.std_vals = train_dataset.std_vals
+
+        model.eval()
+        predictions_list = []
         
-        train_dataset = ChamberHierarchicalDataset(config, mode='train')
-        train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
-        model = LearnableHierarchicalWrapper(
-            input_dim=config.input_size,  
-            annual_hidden_dim=16,
-            daily_hidden_dim=8,
-            output_dim=config.output_size,
-            inner_loss_weight=1.0,
-            enable_contrastive=False,
-            dataset=test_dataset).to(config.device)
-        model.load_state_dict(torch.load(path, weights_only=True))
-    else:
-        path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
-        model = LSTM(config).to(config.device)
-        model.load_state_dict(torch.load(path, weights_only=True))
-        test_dataset = ChamberBaselineDataset(config, mode='test')
-        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+        with torch.no_grad():
+            if model_key == "CHAM-net":
+                for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in train_dataloader:
+                    predictions, _, _, _ = model(
+                        batch_x_current, 
+                        batch_historical_inputs, 
+                        batch_file_idx,
+                        batch_historical_targets
+                    )
+                    predictions_list.append(predictions.cpu().numpy().reshape(-1))
+                for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
+                    predictions, _, _, _ = model(
+                        batch_x_current, 
+                        batch_historical_inputs, 
+                        batch_file_idx,
+                        batch_historical_targets
+                    )
+                    predictions_list.append(predictions.cpu().numpy().reshape(-1))
+            else:
+                # for batch_x, pixel_emb, batch_y in train_dataloader:
+                #     batch_x = batch_x.to(config.device)
+                #     _, prediction = model(batch_x, pixel_emb)
+                #     predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                for batch_x, pixel_emb, batch_y in test_dataloader:
+                    batch_x = batch_x.to(config.device)
+                    pixel_emb = pixel_emb.to(config.device)
+                    _, prediction = model(batch_x, pixel_emb)
+                    predictions_list.append(prediction.cpu().numpy().reshape(-1))
         
-        train_dataset = ChamberBaselineDataset(config, mode='train')
-        train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
-    test_dataset.mean_vals = train_dataset.mean_vals
-    test_dataset.std_vals = train_dataset.std_vals
+        all_model_predictions[model_key] = predictions_list
 
     all_samples_info = []
-    for sample in train_dataset.samples:
-        all_samples_info.append({'site': sample[0], 'year': sample[1], 'mode': 'train'})
+    # for sample in train_dataset.samples:
+    #     all_samples_info.append({'site': sample[0], 'year': sample[1], 'mode': 'train'})
     for sample in test_dataset.samples:
         all_samples_info.append({'site': sample[0], 'year': sample[1], 'mode': 'test'})
 
-    model.eval()
-    predictions_list = []
-    targets_list = []
-    
-    with torch.no_grad():
-        if model_key == "chamnet":
-            for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in train_dataloader:
-                predictions, _, _, _ = model(
-                    batch_x_current, 
-                    batch_historical_inputs, 
-                    batch_file_idx,
-                    batch_historical_targets
-                )
-                predictions_list.append(predictions.cpu().numpy().reshape(-1))
-                targets_list.append(batch_y.cpu().numpy().reshape(-1))
-            for batch_x_current, batch_historical_inputs, batch_y, batch_historical_targets, batch_file_idx in test_dataloader:
-                predictions, _, _, _ = model(
-                    batch_x_current, 
-                    batch_historical_inputs, 
-                    batch_file_idx,
-                    batch_historical_targets
-                )
-                predictions_list.append(predictions.cpu().numpy().reshape(-1))
-                targets_list.append(batch_y.cpu().numpy().reshape(-1))
-        else:
-            for batch_x, batch_y in train_dataloader:
-                _, prediction = model(batch_x)
-                predictions_list.append(prediction.cpu().numpy().reshape(-1))
-                targets_list.append(batch_y.cpu().numpy().reshape(-1))
-            for batch_x, batch_y in test_dataloader:
-                _, prediction = model(batch_x)
-                predictions_list.append(prediction.cpu().numpy().reshape(-1))
-                targets_list.append(batch_y.cpu().numpy().reshape(-1))
-    
-    print(f"Total samples: {len(predictions_list)}")
-    
-    for index in range(len(predictions_list)):
-        predictions = predictions_list[index]
-        targets = targets_list[index]
 
+    targets_list = []
+    with torch.no_grad():
+        # for batch in train_dataloader:
+        #     batch_y = batch[-2] if len(batch) > 2 else batch[1]
+        #     targets_list.append(batch_y.cpu().numpy().reshape(-1))
+        for batch_x, pixel_emb, batch_y in test_dataloader:
+            batch_y = batch_y.to(config.device)
+            targets_list.append(batch_y.cpu().numpy().reshape(-1))
+    
+    print(f"Total samples: {len(targets_list)}")
+    colors = ['green', 'purple', 'red', 'orange', 'brown']
+    for index in range(len(targets_list)):
+        targets = targets_list[index]
         info = all_samples_info[index]
         site = info['site']
         year = info['year']
-        mode = info['mode'] # train or test
+        mode = info['mode']
 
         mask = ~np.isnan(targets)
         if np.sum(mask) == 0:
-            print(f"Warning: No valid ground truth at index {index}, skipping metrics calculation.")
             continue
-        R2 = r2_score(targets[mask], predictions[mask])
-        nrmse = np.sqrt(mean_squared_error(targets[mask], predictions[mask])) / np.mean(targets[mask])
         
         # Create comparison plot
         plt.figure(figsize=(12, 6))
@@ -341,13 +356,15 @@ def draw_all_chamber_plots(model_key: str):
 
         plt.plot(targets, label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
         
+        title_parts = [f'{mode} site: {site} ({year})']
+        for i, model_key in enumerate(model_keys):
+            preds = all_model_predictions[model_key][index]
+            nrmse = np.sqrt(mean_squared_error(targets[mask], preds[mask])) / np.mean(targets[mask])
+            R2 = r2_score(targets[mask], preds[mask])
+            plt.plot(preds, label=f'{model_key}', linewidth=3, color=colors[i % len(colors)], alpha=0.8)
+            title_parts.append(f'{model_key}: {nrmse:.4f}, {R2:.4f}')
         
-        if predictions is not None:
-            plt.plot(predictions, label='CHAM-net', linewidth=3, color='green', alpha=0.8)
-        
-        # Add title based on dataset type
-        plt.title(f'{mode} site: {site} ({year}), nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=14, fontweight='bold')
-        
+        plt.title('\n'.join(title_parts), fontsize=14, fontweight='bold')
         plt.xlabel('Month of Year', fontsize=26, fontweight='bold')
         plt.ylabel('Methane Consumption', fontsize=26, fontweight='bold')
         plt.legend(loc='best', fontsize=18)
@@ -358,7 +375,7 @@ def draw_all_chamber_plots(model_key: str):
         
         # Save figure
         plt.savefig(f'figure/all/{args.dataset}_{index}_{site}_{year}.pdf', dpi=300)
-        print(f"Saved: figure/all/{args.dataset}_{index}_{site}_{year}.pdf")
+        # print(f"Saved: figure/all/{args.dataset}_{index}_{site}_{year}.pdf")
         
         plt.close()
 
@@ -508,7 +525,7 @@ def plot_individual_sites_timeseries():
 
 def main():
     if args.dataset == "chamber":
-        draw_all_chamber_plots("chamnet")
+        draw_all_chamber_plots(["LSTM", 'lstm_alphaearth'])
         # draw_summary_and_map()
         # plot_individual_sites_timeseries()
 

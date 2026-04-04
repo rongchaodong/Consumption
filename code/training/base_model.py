@@ -10,6 +10,7 @@ from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
 from dataset import TEMTemporalDataset, MeMoTemporalDataset, FluxnetBaselineDataset, ChamberBaselineDataset, ChamberAllDataset
+from alpha_earth import LSTM_AlphaEarth_v2
 
 
 config = Config()
@@ -56,7 +57,8 @@ elif args.model == 'pslstm':
     model = P_sLSTM(config).to(config.device)
 elif args.model == 'duet':
     model = DUET(config).to(config.device)
-
+elif args.model == 'lstm_alphaearth':
+    model = LSTM_AlphaEarth_v2(config).to(config.device)
 if args.model == 'hierarchy' and args.data_type == "random" and not args.simulated:
     print("cannot train hierarchy model in random dataset!")
     exit(-1)
@@ -81,13 +83,16 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         logger.info(f'Epoch {epoch}: Training start.')
         running_loss = 0.0
         model.train()
-        for batch_X, batch_y in train_dataloader:
+        for batch_X, pixel_emb, all_years_embs, flag, batch_y in train_dataloader:
             batch_X = batch_X.to(config.device)
+            pixel_emb = pixel_emb.to(config.device)
+            all_years_embs = all_years_embs.to(config.device)
+            flag = flag.to(config.device)
             batch_y = batch_y.to(config.device)
             if torch.isnan(batch_X).any():
                 continue
             # print("batch_X shape:", batch_X.shape)
-            _, prediction = model(batch_X)
+            _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
             # print("prediction shape:", prediction.shape)
             # exit()
 
@@ -116,10 +121,13 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         all_predictions = []
         all_targets = []
         with torch.no_grad():
-            for batch_X, batch_y in test_dataloader:
+            for batch_X, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
                 batch_X = batch_X.to(config.device)
+                pixel_emb = pixel_emb.to(config.device)
+                all_years_embs = all_years_embs.to(config.device)
+                flag = flag.to(config.device)
                 batch_y = batch_y.to(config.device)
-                _, prediction = model(batch_X)
+                _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))
 
@@ -128,17 +136,17 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         mask = ~np.isnan(all_targets)
 
         rmse = np.sqrt(mean_squared_error(all_targets[mask], all_predictions[mask]))
-        nrmse = rmse / np.mean(all_targets[mask])
+        # nrmse = rmse / np.mean(all_targets[mask])
         r2 = r2_score(all_targets[mask], all_predictions[mask])
 
-        logger.info(f'testing rmse {rmse:.4f}, nrmse {nrmse:.4f}, r2 score {r2:.4f}')
+        logger.info(f'testing rmse {rmse:.4f}, r2 score {r2:.4f}')
 
         # early stopping check
         if r2 > r2_max + min_delta:
             r2_max = r2
             wait = 0
             record_param = model.state_dict()
-            best_nrmse = nrmse
+            best_rmse = rmse
             best_r2 = r2
             output_dir = f'../model_save/{args.model}'
             os.makedirs(output_dir, exist_ok=True)
@@ -158,7 +166,7 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
             logger.info(f"Early stopping triggered at epoch {epoch}")
             break
     
-    return best_nrmse, best_r2
+    return best_rmse, best_r2
 
 def main():
     if args.simulated:
@@ -190,7 +198,7 @@ def main():
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
-            best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
+            best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
         elif args.dataset == "chamber":
             # train_dataset = ChamberBaselineDataset(config, mode='train')
             # train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
@@ -201,6 +209,6 @@ def main():
             test_dataset.mean_vals = train_dataset.mean_vals
             test_dataset.std_vals = train_dataset.std_vals
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
-            best_nrmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
+            best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
 if __name__ == "__main__":
     main()
