@@ -343,11 +343,11 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 22),
+        tem_input_vars=slice(0, 3),
         year_range=(1979, 2019),
     )
 
-    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
     # 用同一个seed做split
@@ -391,11 +391,11 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 22),
+        tem_input_vars=slice(0, 3),
         year_range=(1979, 2019),
     )
 
-    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
     # 按区域分
@@ -432,6 +432,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
         year_filter=None,
         target_station_ids=test_ids,
         context_station_ids=train_ids,
+        no_context=True
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
@@ -447,7 +448,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
+    # eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
-    # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random.pt")
-    # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region.pt", test_region='europe')
+    eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_no_vars.pt")
+    # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region_no_vars.pt", test_region='europe')

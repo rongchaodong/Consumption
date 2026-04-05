@@ -7,104 +7,62 @@ from typing import Tuple
 
 class SphericalHarmonicEmbedding(nn.Module):
     """
-    Spherical harmonic embedding for (lat, lon) coordinates.
-    Following Rußwurm et al. 2024 and the gridded TNP paper (Appendix G).
+    Stable sinusoidal positional embedding for (lat, lon).
     
-    Uses associated Legendre polynomials to embed lat/lon into a
-    higher-dimensional representation that captures smooth spatial patterns
-    on the sphere.
+    Instead of full spherical harmonics (numerically unstable at high degrees),
+    uses sinusoidal encoding of 3D Cartesian coordinates on the unit sphere,
+    following Rußwurm et al. 2024's SirenNet approach.
     
-    Input:  (..., 2) where last dim is (lat_deg, lon_deg) in degrees
-    Output: (..., n_harmonics) 
+    (lat, lon) → (x, y, z) on unit sphere → sinusoidal encoding
+    
+    This is numerically stable and captures smooth spatial patterns.
+    
+    Input:  (..., 2) where last dim is (lat_deg, lon_deg)
+    Output: (..., output_dim)
     """
     
-    def __init__(self, max_degree: int = 10):
+    def __init__(self, embed_dim: int = 64, max_freq: int = 10):
         super().__init__()
-        self.max_degree = max_degree
-        # Total number of harmonics: sum_{l=0}^{L} (2l+1) = (L+1)^2
-        self.n_harmonics = (max_degree + 1) ** 2
+        self.embed_dim = embed_dim
+        self.max_freq = max_freq
+        # 3 Cartesian coords × max_freq frequencies × 2 (sin+cos) = output
+        self._output_dim = 3 * max_freq * 2
         
     @property
     def output_dim(self):
-        return self.n_harmonics
+        return self._output_dim
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (..., 2) — (lat_degrees, lon_degrees)
-        Returns: (..., n_harmonics)
+        Returns: (..., 3 * max_freq * 2)
         """
-        lat_deg = x[..., 0]  # latitude in degrees
-        lon_deg = x[..., 1]  # longitude in degrees
+        lat_rad = x[..., 0] * math.pi / 180.0
+        lon_rad = x[..., 1] * math.pi / 180.0
         
-        # Convert to radians
-        # theta = colatitude (0 at north pole, pi at south pole)
-        # phi = longitude (-pi to pi)
-        theta = (90.0 - lat_deg) * math.pi / 180.0  # colatitude
-        phi = lon_deg * math.pi / 180.0
+        # Convert to 3D Cartesian on unit sphere
+        cos_lat = torch.cos(lat_rad)
+        cart_x = cos_lat * torch.cos(lon_rad)
+        cart_y = cos_lat * torch.sin(lon_rad)
+        cart_z = torch.sin(lat_rad)
         
-        cos_theta = torch.cos(theta)
+        # Stack: (..., 3)
+        cart = torch.stack([cart_x, cart_y, cart_z], dim=-1)
         
-        harmonics = []
+        # Sinusoidal encoding at multiple frequencies
+        # freq_bands: 2^0, 2^1, ..., 2^(max_freq-1)
+        freq_bands = 2.0 ** torch.arange(
+            self.max_freq, device=x.device, dtype=x.dtype
+        )  # (max_freq,)
         
-        for l in range(self.max_degree + 1):
-            for m in range(-l, l + 1):
-                if m == 0:
-                    # Y_l^0 = P_l(cos_theta)
-                    P_l = self._legendre_polynomial(l, cos_theta)
-                    harmonics.append(P_l)
-                elif m > 0:
-                    # Y_l^m ~ P_l^m(cos_theta) * cos(m*phi)
-                    P_lm = self._associated_legendre(l, m, cos_theta)
-                    harmonics.append(P_lm * torch.cos(m * phi))
-                else:
-                    # Y_l^{-m} ~ P_l^m(cos_theta) * sin(m*phi)
-                    P_lm = self._associated_legendre(l, -m, cos_theta)
-                    harmonics.append(P_lm * torch.sin(-m * phi))
+        # (..., 3, 1) * (max_freq,) → (..., 3, max_freq)
+        angles = cart.unsqueeze(-1) * freq_bands * math.pi
         
-        return torch.stack(harmonics, dim=-1)  # (..., n_harmonics)
-    
-    @staticmethod
-    def _legendre_polynomial(l: int, x: torch.Tensor) -> torch.Tensor:
-        """Compute Legendre polynomial P_l(x) using recurrence."""
-        if l == 0:
-            return torch.ones_like(x)
-        elif l == 1:
-            return x
-        else:
-            P_prev2 = torch.ones_like(x)   # P_0
-            P_prev1 = x                     # P_1
-            for k in range(2, l + 1):
-                P_curr = ((2 * k - 1) * x * P_prev1 - (k - 1) * P_prev2) / k
-                P_prev2 = P_prev1
-                P_prev1 = P_curr
-            return P_prev1
-    
-    @staticmethod
-    def _associated_legendre(l: int, m: int, x: torch.Tensor) -> torch.Tensor:
-        """Compute associated Legendre polynomial P_l^m(x)."""
-        assert m >= 0
-        # Start with P_m^m
-        pmm = torch.ones_like(x)
-        if m > 0:
-            sin_theta = torch.sqrt((1 - x * x).clamp(min=1e-8))
-            for i in range(1, m + 1):
-                pmm = pmm * (-(2 * i - 1)) * sin_theta
+        # (..., 3, max_freq) → sin and cos → (..., 3, max_freq * 2)
+        encoded = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
         
-        if l == m:
-            return pmm
-        
-        # P_{m+1}^m
-        pmm1 = x * (2 * m + 1) * pmm
-        if l == m + 1:
-            return pmm1
-        
-        # Recurrence for l > m+1
-        for k in range(m + 2, l + 1):
-            pll = (x * (2 * k - 1) * pmm1 - (k + m - 1) * pmm) / (k - m)
-            pmm = pmm1
-            pmm1 = pll
-        
-        return pmm1
+        # Flatten last two dims: (..., 3 * max_freq * 2)
+        return encoded.flatten(-2, -1)
 
 
 class FourierTimeEmbedding(nn.Module):
@@ -118,12 +76,13 @@ class FourierTimeEmbedding(nn.Module):
     Output: (..., 2*L)
     """
     
-    def __init__(self, L: int = 10, lambda_min: float = 1.0, lambda_max: float = 12.0):
+    def __init__(self, L: int = 10, lambda_min: float = 1.0, lambda_max: float = 8760.0):
         """
         Args:
             L: number of frequency pairs (output dim = 2*L)
             lambda_min: minimum wavelength (1 = 1 month resolution)
-            lambda_max: maximum wavelength (12 months if using month-based time)
+            lambda_max: maximum wavelength (8760 hours = 1 year, 
+                        or 12 months if using month-based time)
         """
         super().__init__()
         self.L = L
@@ -165,12 +124,12 @@ class SpatioTemporalEmbedding(nn.Module):
     Output: (..., output_dim)
     """
     
-    def __init__(self, d_model: int = 128, max_degree: int = 10, 
+    def __init__(self, d_model: int = 128, spatial_max_freq: int = 10,
                  fourier_L: int = 10, lambda_min: float = 1.0, lambda_max: float = 480.0):
         """
         Args:
             d_model: output dimension
-            max_degree: max degree for spherical harmonics
+            spatial_max_freq: number of frequency bands for spatial encoding
             fourier_L: number of Fourier frequency pairs for time
             lambda_min: min wavelength for time (1 month)
             lambda_max: max wavelength for time (480 months = 40 years)
@@ -180,7 +139,7 @@ class SpatioTemporalEmbedding(nn.Module):
         self.time_embedding = FourierTimeEmbedding(
             L=fourier_L, lambda_min=lambda_min, lambda_max=lambda_max
         )
-        self.spatial_embedding = SphericalHarmonicEmbedding(max_degree=max_degree)
+        self.spatial_embedding = SphericalHarmonicEmbedding(max_freq=spatial_max_freq)
         
         raw_dim = self.time_embedding.output_dim + self.spatial_embedding.output_dim
         
@@ -201,11 +160,13 @@ class SpatioTemporalEmbedding(nn.Module):
         x: (..., 3) — (time, lat, lon)
         Returns: (..., d_model)
         """
-        time_feat = x[..., 0]      # (...,)
+        original_shape = x.shape[:-1]  # 记住除最后一维外的shape
+        
+        time_feat = x[..., 0:1]    # (..., 1) — 保持维度不降
         spatial_feat = x[..., 1:3]  # (..., 2) = (lat, lon)
         
         time_emb = self.time_embedding(time_feat)        # (..., 2*L)
-        spatial_emb = self.spatial_embedding(spatial_feat) # (..., n_harmonics)
+        spatial_emb = self.spatial_embedding(spatial_feat) # (..., n_spatial)
         
         combined = torch.cat([time_emb, spatial_emb], dim=-1)  # (..., raw_dim)
         

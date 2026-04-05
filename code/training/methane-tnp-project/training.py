@@ -9,9 +9,10 @@ import logging
 parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
 parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, transformer")
+parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
 args = parser.parse_args()
 
-def train(logger: logging.Logger, scenario: str = 'temporal'):
+def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars'):
     # =============================================
     # Config
     # =============================================
@@ -26,7 +27,10 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
     pt = 1.0
 
     # Model
-    d_x = 22           # (time, lat, lon) shared
+    if with_env == 'with_vars':
+        d_x = 22           # (time, lat, lon) + 19 env vars
+    else:
+        d_x = 3            # (time, lat, lon) shared
     d_y = 1
     d_model = 128
     coarse_grid_shape = (32, 64)
@@ -51,12 +55,12 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=1024, batch_size=4,
             year_range=(1979, 2014),   # 训练: 1979-2013
-            tem_input_vars=slice(0, 22)
+            tem_input_vars=slice(0, d_x)
         )
         testing_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=4,
             year_range=(2014, 2019),   # 测试: 2014-2018
-            tem_input_vars=slice(0, 22)
+            tem_input_vars=slice(0, d_x)
         )
     elif scenario == 'spatial_random':
         # =============================================
@@ -67,13 +71,13 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
             spatial_split='random_train',
             spatial_seed=42,
             spatial_train_ratio=0.8,
-            tem_input_vars=slice(0, 22),
+            tem_input_vars=slice(0, d_x),
         )
         testing_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=4,
             spatial_split='random_test',
             spatial_seed=42,
-            tem_input_vars=slice(0, 22),
+            tem_input_vars=slice(0, d_x),
             spatial_train_ratio=0.8,
         )
     elif scenario == 'spatial_region':
@@ -84,13 +88,13 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
             samples_per_epoch=1024, batch_size=4,
             spatial_split='region_train',
             test_region='europe',
-            tem_input_vars=slice(0, 22),
+            tem_input_vars=slice(0, d_x),
         )
         testing_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=4,
             spatial_split='region_test',
             test_region='europe',
-            tem_input_vars=slice(0, 22),
+            tem_input_vars=slice(0, d_x),
         )
 
     train_gen = training_generator
@@ -187,7 +191,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal'):
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
     logger.info(f"Training complete. Best NLL: {best_loss:.4f}")
@@ -211,8 +215,9 @@ if __name__ == "__main__":
     os.makedirs("./logs", exist_ok=True)
     
     scenario = args.task
+    env_flag = "with_vars" if args.with_env else "no_vars"
     logging.basicConfig(
-        filename=f"logs/{args.model}_{scenario}.log" if scenario else "logs/training-unknown.log", 
+        filename=f"logs/{args.model}_{scenario}_{env_flag}.log" if scenario else "logs/training-unknown.log", 
         filemode="a",
         format="%(asctime)s - %(levelname)s - %(message)s",
         level=logging.INFO 
@@ -221,7 +226,7 @@ if __name__ == "__main__":
     model = args.model
     if model == 'TNP':
         logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
-        train(logger=logger, scenario=scenario)
+        train(logger=logger, scenario=scenario, with_env=env_flag)
     elif model in ('LSTM', 'Transformer'):
         from train_baseline import train_baseline
         logger.info(f"Training {model} on {scenario} scenario")
