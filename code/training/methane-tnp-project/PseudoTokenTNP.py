@@ -91,12 +91,16 @@ class MHCAGridDecoder(nn.Module):
         mhca_layer: nn.Module,
         top_k_ctot: Optional[int] = 3,
         roll_dims: Optional[Tuple[int, ...]] = None,
+        spatial_dims: Optional[Tuple[int, ...]] = None,
+        driver_aware_search=False,
     ):
         super().__init__()
 
         self.mhca_layer = mhca_layer
         self.top_k_ctot = top_k_ctot
         self.roll_dims = roll_dims
+        self.spatial_dims = spatial_dims
+        self.driver_aware_search = driver_aware_search
 
     def forward(
         self, xc: torch.Tensor, zc: torch.Tensor, xt: torch.Tensor, zt: torch.Tensor
@@ -107,12 +111,26 @@ class MHCAGridDecoder(nn.Module):
             num_batches, nt = zt.shape[:2]
 
             # (batch_size, n, k).
-            nearest_idx, mask = nearest_gridded_neighbours(
-                xt,
-                xc,
-                k=self.top_k_ctot,
-                roll_dims=self.roll_dims,
-            )
+            # select useful drivers to find the useful neighbors
+            if self.driver_aware_search:
+                assert self.spatial_dims is not None, "Must specify spatial_dims for driver-aware search."
+                # print("Using spatial_dims for nearest neighbor search:", spatial_dims)
+                xc_flat, _ = flatten_grid(xc)  # (B, M, d_x)
+                spatial_dims_list = list(self.spatial_dims)
+                grid_feats = xc_flat[..., spatial_dims_list]  # (B, M, len(spatial_dims))
+                target_feats = xt[..., spatial_dims_list]  # (B, Nt, len(spatial_dims))
+
+                distances = torch.cdist(target_feats, grid_feats)  # (B, Nt, M)
+                _, top_k_idx = torch.topk(distances, k=self.top_k_ctot, dim=-1, largest=False)  # (B, Nt, top_k_ctot)
+                nearest_idx = top_k_idx
+                mask = torch.ones_like(nearest_idx, dtype=torch.bool)
+            else: 
+                nearest_idx, mask = nearest_gridded_neighbours(
+                    xt,
+                    xc,
+                    k=self.top_k_ctot,
+                    roll_dims=self.roll_dims,
+                )
 
             batch_idx = (
                 torch.arange(num_batches)
@@ -270,13 +288,13 @@ def nearest_gridded_neighbours(
     x_grid: torch.Tensor,
     k: int = 1,
     roll_dims: Optional[Tuple[int, ...]] = None,
-    spatial_dims: Optional[Tuple[int, ...]] = None,
+    spatial_dims: Optional[Tuple[int, ...]] = (1, 2),
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     grid_shape = torch.as_tensor(x_grid.shape[1:-1], device=x.device)
     x_grid_flat, _ = flatten_grid(x_grid)
 
     num_grid_dims = len(grid_shape)  # (lat, lon)
-    coord_dims = x.shape[-1]      
+    coord_dims = x.shape[-1]     
 
     if spatial_dims is not None:
         x_spatial = x[..., list(spatial_dims)]
@@ -620,7 +638,7 @@ class PseudoTokenGridEncoder(nn.Module):
         return x_grid, z_grid
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False):
         super().__init__()
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
@@ -647,7 +665,12 @@ class PseudoTokenTNP(nn.Module):
         
         # an alternative is to use a transfomer decoder doing cross-attention with top-k (9) neighbors
         self.output_head = MLP(d_model, 2 * d_y, hidden_dim=d_model, layers=2)
-        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=9, roll_dims=(-1,))
+        # soil = (4, 5, 6, 9, 21)
+        if driver_aware_search:
+            spatial_dims = (4, 5, 6, 9, 21)
+        else:
+            spatial_dims = (1, 2)  # lat, lon
+        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=9, roll_dims=(-1,), driver_aware_search=driver_aware_search)
 
         self.likehood = HeteroscedasticNormalLikelihood()
 

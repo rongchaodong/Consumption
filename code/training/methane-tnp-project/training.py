@@ -191,7 +191,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}_driver.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
     logger.info(f"Training complete. Best NLL: {best_loss:.4f}")

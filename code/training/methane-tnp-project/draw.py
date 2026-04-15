@@ -251,7 +251,7 @@ def plot_overall_scatter(all_pred, all_true, r2, rmse, save_path):
 def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     """Temporal extrapolation: train 1979-2013, test 2014-2018"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./figures/temporal_extrapolation_allvars"
+    save_dir = "./figures/temporal_extrapolation_with_vars"
     os.makedirs(save_dir, exist_ok=True)
 
     # 加载完整数据 (需要2014-2018的TEM)
@@ -343,11 +343,11 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 3),
+        tem_input_vars=slice(0, 22),
         year_range=(1979, 2019),
     )
 
-    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
     # 用同一个seed做split
@@ -374,9 +374,9 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
         if not np.isnan(res['r2']):
             plot_station(res, save_dir)
 
-    plot_overall_scatter(all_pred, all_true, r2, rmse,
-                         os.path.join(save_dir, 'overall_scatter.png'))
-    print(f"Figures saved to {save_dir}/")
+    # plot_overall_scatter(all_pred, all_true, r2, rmse,
+    #                      os.path.join(save_dir, 'overall_scatter.png'))
+    # print(f"Figures saved to {save_dir}/")
 
 
 def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
@@ -448,7 +448,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    # eval_temporal("./checkpoints/best_TNP_model_temporal.pt")
+    eval_temporal("./checkpoints/best_TNP_model_temporal_with_vars_driver.pt")
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
-    eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_no_vars.pt")
+    # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_with_vars.pt")
     # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region_no_vars.pt", test_region='europe')
