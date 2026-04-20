@@ -133,7 +133,7 @@ def predict_all_stations(model, gen, device, year_filter=None,
             is_valid = valid_all[sid]
 
             with torch.no_grad():
-                dist = model(xc_grid, yc_grid, xc_off, yc_off, xt)
+                dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
 
             pred_norm = dist.loc[0, 0, 0].cpu().item()
             std_norm = dist.scale[0, 0, 0].cpu().item()
@@ -285,9 +285,9 @@ def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     print(f"Overall RMSE: {rmse:.4f}")
 
     # 画每个站点的图
-    # for res in results:
-    #     if not np.isnan(res['r2']):
-    #         plot_station(res, save_dir)
+    for res in results:
+        if not np.isnan(res['r2']):
+            plot_station(res, save_dir)
 
     # # 画overall scatter
     # plot_overall_scatter(all_pred, all_true, r2, rmse,
@@ -448,7 +448,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    eval_temporal("./checkpoints/best_TNP_model_temporal_with_vars_driver.pt")
+    eval_temporal("./checkpoints/best_TNP_model_temporal_with_vars_autodriver.pt")
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
     # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_with_vars.pt")
     # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region_no_vars.pt", test_region='europe')

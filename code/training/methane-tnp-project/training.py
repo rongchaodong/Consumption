@@ -141,7 +141,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
             # --- Forward ---
             with torch.amp.autocast('cuda'):
-                dist = model(
+                dist, driver_dist, methane_from_drivers = model(
                     xc_grid=xc_grid,
                     yc_grid=yc_grid,
                     xc_off=xc_off,
@@ -156,7 +156,24 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
                 valid_mask_expanded = valid_mask.unsqueeze(-1).expand_as(log_probs)
 
                 n_valid = valid_mask_expanded.sum().clamp(min=1)
-                nll = -(log_probs * valid_mask_expanded).sum() / n_valid
+                main_nll = -(log_probs * valid_mask_expanded).sum() / n_valid
+
+                # ---Add driver loss ---
+                xt_drivers = xt[..., 3:] # (B, max_Nt, d_x-3=19)
+                driver_log_probs = driver_dist.log_prob(xt_drivers)  # (B, max_Nt, d_drivers)
+                driver_valid_exp = valid_mask.unsqueeze(-1).expand_as(driver_log_probs)
+                n_valid_d = driver_valid_exp.sum().clamp(min=1)
+                driver_nll = -(driver_log_probs * driver_valid_exp).sum() / n_valid_d
+
+                # ---add methane-from-driver loss ---
+                methane_log_probs = methane_from_drivers.log_prob(yt)  # (B, max_Nt, d_y)
+                methane_valid_exp = valid_mask.unsqueeze(-1).expand_as(methane_log_probs)
+                n_valid_m = methane_valid_exp.sum().clamp(min=1)
+                methane_nll = -(methane_log_probs * methane_valid_exp).sum() / n_valid_m
+
+                weight_driver_loss = 0.01
+                weight_methane_loss = 0.05
+                nll = main_nll + weight_driver_loss * driver_nll + weight_methane_loss * methane_nll
 
             # --- Backward ---
             optimizer.zero_grad()
@@ -178,12 +195,18 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             print(
                 f"Epoch {epoch:4d}/{num_epochs} | "
                 f"NLL: {avg_loss:.4f} | "
+                f'Methane NLL: {main_nll.item():.4f} | '
+                f"Driver NLL: {driver_nll.item():.4f} | "
+                f"predicted methane NLL: {methane_nll.item():.4f} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
         logger.info(
                 f"Epoch {epoch:4d}/{num_epochs} | "
                 f"NLL: {avg_loss:.4f} | "
+                f'Methane NLL: {main_nll.item():.4f} | '
+                f"Driver NLL: {driver_nll.item():.4f} | "
+                f"predicted methane NLL: {methane_nll.item():.4f} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
@@ -191,7 +214,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}_driver.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}_autodriver.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
     logger.info(f"Training complete. Best NLL: {best_loss:.4f}")

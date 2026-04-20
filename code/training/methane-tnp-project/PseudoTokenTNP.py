@@ -665,6 +665,9 @@ class PseudoTokenTNP(nn.Module):
         
         # an alternative is to use a transfomer decoder doing cross-attention with top-k (9) neighbors
         self.output_head = MLP(d_model, 2 * d_y, hidden_dim=d_model, layers=2)
+        self.d_drivers = 19
+        self.driver_head = MLP(d_model, 2 * self.d_drivers, hidden_dim=d_model, layers=2)
+        self.driver_to_methane_head = MLP(self.d_drivers, 2 * d_y, hidden_dim=d_model, layers=2)
         # soil = (4, 5, 6, 9, 21)
         if driver_aware_search:
             spatial_dims = (4, 5, 6, 9, 21)
@@ -716,8 +719,12 @@ class PseudoTokenTNP(nn.Module):
         # zt = zt[..., -xt.shape[-2] :, :]
         zt = self.decoder(xc_grid, zc_grid, xt, zt)
         distribution = self.likehood(self.output_head(zt))
+
+        driver_distribution = self.likehood(self.driver_head(zt))
+        predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
+        methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
         
-        return distribution
+        return distribution, driver_distribution, methane_from_drivers
     
 class Likelihood(nn.Module):
     def forward(self, x: torch.Tensor) -> td.Distribution:
