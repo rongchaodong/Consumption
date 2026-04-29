@@ -615,10 +615,11 @@ def time_feature_to_year_month(time_val):
     return year, month
 
 class ChamberAllDataset(Dataset):
-    def __init__(self, config, mode='train', grid_size=3):
+    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42):
         self.config = config
         self.mode = mode
         self.grid_size = grid_size
+        self.task_type = task_type
         n_pixels = grid_size * grid_size
         
         data_dir = '../../data_processed/chamber/all/'
@@ -657,13 +658,47 @@ class ChamberAllDataset(Dataset):
             site: np.mean(embs, axis=0) for site, embs in site_embs.items()
         }
         
-        # ---- 主数据 ----
-        if mode == 'train':
-            self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
-            self.y_data = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
-        elif mode == 'test':
-            self.x_data = torch.tensor(np.load(f'{data_dir}test_data_x.npy'), dtype=torch.float32)
-            self.y_data = torch.tensor(np.load(f'{data_dir}test_data_y.npy'), dtype=torch.float32)
+        if task_type == 'temporal':
+            if mode == 'train':
+                self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
+                self.y_data = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
+            elif mode == 'test':
+                self.x_data = torch.tensor(np.load(f'{data_dir}test_data_x.npy'), dtype=torch.float32)
+                self.y_data = torch.tensor(np.load(f'{data_dir}test_data_y.npy'), dtype=torch.float32)
+        elif task_type == 'spatial':
+            x_train = np.load(f'{data_dir}train_data_x.npy')
+            y_train = np.load(f'{data_dir}train_data_y.npy')
+            x_test = np.load(f'{data_dir}test_data_x.npy')
+            y_test = np.load(f'{data_dir}test_data_y.npy')
+            
+            x_all = np.concatenate([x_train, x_test], axis=0)
+            y_all = np.concatenate([y_train, y_test], axis=0)
+            
+            sample_sites = []
+            for i in range(len(x_all)):
+                lat = x_all[i, 0, 1]
+                lon = x_all[i, 0, 2]
+                sample_sites.append(f"{lat:.4f}_{lon:.4f}")
+            
+            unique_sites = list(set(sample_sites))
+            rng = np.random.RandomState(random_seed)
+            rng.shuffle(unique_sites)
+            split_idx = int(len(unique_sites) * 0.8)
+            train_sites = set(unique_sites[:split_idx])
+            test_sites = set(unique_sites[split_idx:])
+            
+            train_mask = np.array([s in train_sites for s in sample_sites])
+            test_mask = ~train_mask
+            
+            if mode == 'train':
+                self.x_data = torch.tensor(x_all[train_mask], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[train_mask], dtype=torch.float32)
+            elif mode == 'test':
+                self.x_data = torch.tensor(x_all[test_mask], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[test_mask], dtype=torch.float32)
+            
+            print(f"Spatial split (seed={random_seed}): "
+                  f"{len(unique_sites)} sites -> {len(train_sites)} train, {len(test_sites)} test")
         
         self.y_mean = np.nanmean(self.y_data, axis=0)
         self.y_std = np.nanstd(self.y_data, axis=0)
@@ -697,15 +732,13 @@ class ChamberAllDataset(Dataset):
             elif sk in self.site_mean_emb:
                 n_fallback += 1
             else:
-                n_missing += 1
                 closest = self._find_closest_site(sk)
-                # try again
                 if (closest, year) in self.pixel_emb_dict:
                     n_exact += 1
-                    n_missing -= 1
                 elif closest in self.site_mean_emb:
                     n_fallback += 1
-                    n_missing -= 1
+                else:
+                    n_missing += 1
 
         print(f"Loaded {mode}: {len(self.x_data)} samples | "
               f"Exact: {n_exact}, Fallback(mean): {n_fallback}, Missing: {n_missing}")

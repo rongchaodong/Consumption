@@ -5,3 +5,6 @@ figure/
 model_save/
 *.csv
 __pycache__/
+figures/
+checkpoints/
+logs/

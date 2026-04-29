@@ -273,8 +273,16 @@ def draw_all_chamber_plots(model_keys: list):
             test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
             train_dataset = ChamberAllDataset(config, mode='train')
             train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
+        elif model_key == "lstm_alphaearth_spatial":
+            path = f'../model_save/lstm_alphaearth/{args.dataset}_base_obs_2.pth'
+            model = LSTM_AlphaEarth_v2(config, use_spatial_attn=True).to(config.device)
+            model.load_state_dict(torch.load(path, weights_only=True))
+            test_dataset = ChamberAllDataset(config, mode='test')
+            test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+            train_dataset = ChamberAllDataset(config, mode='train')
+            train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
         elif model_key == "lstm_alphaearth":
-            path = f'../model_save/lstm_alphaearth/{args.dataset}_base_obs.pth'
+            path = f'../model_save/lstm_alphaearth/{args.dataset}_base_obs_1.pth'
             model = LSTM_AlphaEarth_v2(config).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
             test_dataset = ChamberAllDataset(config, mode='test')
@@ -305,15 +313,23 @@ def draw_all_chamber_plots(model_keys: list):
                         batch_historical_targets
                     )
                     predictions_list.append(predictions.cpu().numpy().reshape(-1))
-            else:
+            elif model_key == 'LSTM':
                 # for batch_x, pixel_emb, batch_y in train_dataloader:
                 #     batch_x = batch_x.to(config.device)
                 #     _, prediction = model(batch_x, pixel_emb)
                 #     predictions_list.append(prediction.cpu().numpy().reshape(-1))
-                for batch_x, pixel_emb, batch_y in test_dataloader:
+                for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
                     batch_x = batch_x.to(config.device)
                     pixel_emb = pixel_emb.to(config.device)
                     _, prediction = model(batch_x, pixel_emb)
+                    predictions_list.append(prediction.cpu().numpy().reshape(-1))
+            else:
+                for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
+                    batch_x = batch_x.to(config.device)
+                    pixel_emb = pixel_emb.to(config.device)
+                    all_years_embs = all_years_embs.to(config.device)
+                    flag = flag.to(config.device)
+                    _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
                     predictions_list.append(prediction.cpu().numpy().reshape(-1))
         
         all_model_predictions[model_key] = predictions_list
@@ -330,12 +346,12 @@ def draw_all_chamber_plots(model_keys: list):
         # for batch in train_dataloader:
         #     batch_y = batch[-2] if len(batch) > 2 else batch[1]
         #     targets_list.append(batch_y.cpu().numpy().reshape(-1))
-        for batch_x, pixel_emb, batch_y in test_dataloader:
+        for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
             batch_y = batch_y.to(config.device)
             targets_list.append(batch_y.cpu().numpy().reshape(-1))
     
     print(f"Total samples: {len(targets_list)}")
-    colors = ['green', 'purple', 'red', 'orange', 'brown']
+    colors = ['orange', 'purple', 'red', 'orange', 'brown']
     for index in range(len(targets_list)):
         targets = targets_list[index]
         info = all_samples_info[index]
@@ -525,7 +541,7 @@ def plot_individual_sites_timeseries():
 
 def main():
     if args.dataset == "chamber":
-        draw_all_chamber_plots(["LSTM", 'lstm_alphaearth'])
+        draw_all_chamber_plots(["LSTM", 'lstm_alphaearth', 'lstm_alphaearth_spatial'])
         # draw_summary_and_map()
         # plot_individual_sites_timeseries()
 
