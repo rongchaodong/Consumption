@@ -14,6 +14,218 @@ def time_feature_to_year_month(time_val):
     month = (month_total - 1) % 12  # 0-based month index
     return year, month
 
+def temporal_predict_all_stations(model, gen, device, year_filter=None,
+                         target_station_ids=None, context_station_ids=None,
+                         two_stage=True):
+    """
+    新增: two_stage 模式。
+    - Stage 1: no_context=True 跑一遍，收集所有(sid, month)的预测值
+    - Stage 2: 用stage 1的预测作为伪context再跑一遍
+    """
+    n_stations = gen.n_chamber
+    model.eval()
+
+    # ===========================================================
+    # Stage 1: 收集所有站点的伪context (only if two_stage=True)
+    # ===========================================================
+    pseudo_context = None
+    if two_stage:
+        print("=== Stage 1: collecting pseudo-context predictions ===")
+        # pseudo_x[sid, month] = (time, lat, lon, ...) 即 cx[sid] 的当月切片
+        # pseudo_y[sid, month] = stage 1 predicted methane (normalized)
+        pseudo_y = np.full((n_stations, 12), np.nan, dtype=np.float32)
+
+        with torch.no_grad():
+            for sid in range(n_stations):
+                # 推算年份（同原逻辑）
+                time_vals = gen.chamber_x[sid, :, 0]
+                first_valid = np.where(~np.isnan(time_vals))[0]
+                if len(first_valid) == 0:
+                    continue
+                sample_time = time_vals[first_valid[0]]
+                year, _ = time_feature_to_year_month(sample_time)
+                if year < gen.year_start or year >= gen.year_end:
+                    continue
+                eval_year_idx = year - gen.year_start
+
+                for month in range(12):
+                    tem_x_slice = gen.tem_x[eval_year_idx, :, :, month, :]
+                    tem_y_slice = gen.tem_y[eval_year_idx, :, :, month]
+
+                    xc_grid = gen._norm_tem_x(tem_x_slice).unsqueeze(0).to(device)
+                    yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1).unsqueeze(0).to(device)
+
+                    chamber_x_month = np.nan_to_num(gen.chamber_x[:, month, :], nan=0.0)
+                    cx = gen._norm_chamber_x(chamber_x_month)
+
+                    # Stage 1: 完全无context
+                    n_features = cx.shape[-1]
+                    xc_off = torch.zeros(1, 0, n_features).to(device)
+                    yc_off = torch.zeros(1, 0, 1).to(device)
+
+                    xt = cx[sid:sid + 1].unsqueeze(0).to(device)
+
+                    dist, _, _ = model(xc_grid, yc_grid, xc_off, yc_off, xt)
+                    pseudo_y[sid, month] = dist.loc[0, 0, 0].cpu().item()
+
+                if (sid + 1) % 200 == 0:
+                    print(f"  Stage 1: {sid + 1}/{n_stations}")
+
+        pseudo_y_tensor = torch.as_tensor(pseudo_y, dtype=torch.float32)
+        print("Stage 1 done. Starting Stage 2...")
+
+    # ===========================================================
+    # Stage 2 (or normal mode): 评估目标站点
+    # ===========================================================
+    results = []
+    all_pred = []
+    all_true = []
+    skipped = 0
+
+    if target_station_ids is not None:
+        eval_sids = target_station_ids
+    else:
+        eval_sids = list(range(n_stations))
+
+    for sid in eval_sids:
+        time_vals = gen.chamber_x[sid, :, 0]
+        first_valid = np.where(~np.isnan(time_vals))[0]
+        if len(first_valid) == 0:
+            skipped += 1
+            continue
+
+        sample_time = time_vals[first_valid[0]]
+        year, _ = time_feature_to_year_month(sample_time)
+
+        if year_filter is not None:
+            if year < year_filter[0] or year > year_filter[1]:
+                skipped += 1
+                continue
+
+        if year < gen.year_start or year >= gen.year_end:
+            skipped += 1
+            continue
+
+        eval_year_idx = year - gen.year_start
+
+        lat = gen.chamber_x[sid, 0, 1]
+        lon = gen.chamber_x[sid, 0, 2]
+        if np.isnan(lat) or np.isnan(lon):
+            for m in range(12):
+                if not np.isnan(gen.chamber_x[sid, m, 1]):
+                    lat = gen.chamber_x[sid, m, 1]
+                    lon = gen.chamber_x[sid, m, 2]
+                    break
+
+        preds_12 = []
+        trues_12 = []
+        stds_12 = []
+        valid_12 = []
+
+        for month in range(12):
+            tem_x_slice = gen.tem_x[eval_year_idx, :, :, month, :]
+            tem_y_slice = gen.tem_y[eval_year_idx, :, :, month]
+
+            xc_grid = gen._norm_tem_x(tem_x_slice).unsqueeze(0).to(device)
+            yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1).unsqueeze(0).to(device)
+
+            chamber_x_month = gen.chamber_x[:, month, :]
+            chamber_y_month = gen.chamber_y[:, month]
+
+            valid_all = (~np.isnan(chamber_x_month).any(axis=1)) & \
+                        (~np.isnan(chamber_y_month))
+
+            chamber_x_month = np.nan_to_num(chamber_x_month, nan=0.0)
+            chamber_y_month = np.nan_to_num(chamber_y_month, nan=0.0)
+
+            cx = gen._norm_chamber_x(chamber_x_month)
+            cy = gen._norm_chamber_y(chamber_y_month)
+
+            # ----- 构造context -----
+            if two_stage:
+                # 用stage 1的伪预测作为context
+                # context = 所有除当前sid外的、stage 1有效预测的station
+                pseudo_valid = ~torch.isnan(pseudo_y_tensor[:, month])  # (N,)
+                pseudo_valid[sid] = False  # 排除target自己
+                if context_station_ids is not None:
+                    ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
+                    ctx_mask[context_station_ids] = True
+                    ctx_mask[sid] = False
+                    pseudo_valid = pseudo_valid & ctx_mask
+
+                xc_off = cx[pseudo_valid].unsqueeze(0).to(device)
+                yc_off = pseudo_y_tensor[pseudo_valid, month].unsqueeze(-1).unsqueeze(0).to(device)
+            else:
+                other_mask = torch.ones(n_stations, dtype=torch.bool)
+                other_mask[sid] = False
+                if context_station_ids is not None:
+                    ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
+                    ctx_mask[context_station_ids] = True
+                    ctx_mask[sid] = False
+                    context_mask = ctx_mask & torch.as_tensor(valid_all)
+                else:
+                    context_mask = other_mask & torch.as_tensor(valid_all)
+
+                xc_off = cx[context_mask].unsqueeze(0).to(device)
+                yc_off = cy[context_mask].unsqueeze(-1).unsqueeze(0).to(device)
+
+            xt = cx[sid:sid + 1].unsqueeze(0).to(device)
+            yt_true_norm = cy[sid].item()
+            is_valid = valid_all[sid]
+
+            with torch.no_grad():
+                dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
+
+            pred_norm = dist.loc[0, 0, 0].cpu().item()
+            std_norm = dist.scale[0, 0, 0].cpu().item()
+
+            pred_val = pred_norm * gen.chamber_y_std + gen.chamber_y_mean
+            true_val = yt_true_norm * gen.chamber_y_std + gen.chamber_y_mean
+            std_val = std_norm * gen.chamber_y_std
+
+            preds_12.append(pred_val)
+            trues_12.append(true_val)
+            stds_12.append(std_val)
+            valid_12.append(is_valid)
+
+            if is_valid:
+                all_pred.append(pred_val)
+                all_true.append(true_val)
+
+        # 后面per-station metrics和results.append逻辑跟原来完全一样
+        preds_12 = np.array(preds_12)
+        trues_12 = np.array(trues_12)
+        stds_12 = np.array(stds_12)
+        valid_12 = np.array(valid_12)
+
+        if valid_12.sum() >= 2:
+            p_valid = preds_12[valid_12]
+            t_valid = trues_12[valid_12]
+            ss_res = np.sum((t_valid - p_valid) ** 2)
+            ss_tot = np.sum((t_valid - np.mean(t_valid)) ** 2)
+            r2 = 1 - ss_res / ss_tot if ss_tot > 0 else float('nan')
+            rmse = np.sqrt(np.mean((t_valid - p_valid) ** 2))
+            nrmse = rmse / (np.mean(t_valid) + 1e-8)
+        else:
+            r2 = float('nan')
+            nrmse = float('nan')
+
+        results.append({
+            'sid': sid, 'year': year, 'lat': lat, 'lon': lon,
+            'preds': preds_12, 'trues': trues_12, 'stds': stds_12,
+            'valid': valid_12, 'r2': r2, 'nrmse': nrmse,
+        })
+
+        if (sid + 1) % 100 == 0 or sid == eval_sids[0]:
+            print(f"  Station {sid + 1}/{n_stations} | year={year} | "
+                  f"R2: {r2:.4f} | NRMSE: {nrmse:.4f}")
+
+    all_pred = np.array(all_pred)
+    all_true = np.array(all_true)
+
+    print(f"\nDone. Evaluated {len(results)} stations, skipped {skipped}")
+    return results, all_pred, all_true
+
 
 def predict_all_stations(model, gen, device, year_filter=None,
                          target_station_ids=None, context_station_ids=None,
@@ -276,8 +488,8 @@ def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     print(f"Overall RMSE: {rmse:.4f}")
 
     print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
-    results, all_pred, all_true = predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018), no_context=True
+    results, all_pred, all_true = temporal_predict_all_stations(
+        model, gen, device, year_filter=(2014, 2018), two_stage=True
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)

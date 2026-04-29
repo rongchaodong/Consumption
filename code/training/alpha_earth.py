@@ -52,6 +52,7 @@ class LSTM_AlphaEarth_v2(nn.Module):
             nn.Linear(hidden // 4, configs.output_size)
         )
 
+        self.yearly_query_proj = nn.Linear(configs.input_size, emb_dim)
         self.query_proj = nn.Linear(configs.input_size + emb_dim, emb_dim)
         self.year_infiller = nn.MultiheadAttention(emb_dim, num_heads=8, batch_first=True)
         self.year_norm = nn.LayerNorm(emb_dim)
@@ -68,7 +69,11 @@ class LSTM_AlphaEarth_v2(nn.Module):
             sub_all_years_embs = all_years_embs[flag]  # [B_sub, 8, 9, 64]
             M, K, N, D = sub_all_years_embs.shape  # [B, 8, 9, 64]
 
-            query = sub_pixel_embs.reshape(M * N, 1, D)  # [B_sub*9, 1, 64]
+            # environmental drivers as query
+            query = x_features[flag].mean(dim=1)  # [B_sub, input_size]
+            query = self.yearly_query_proj(query).unsqueeze(1).expand(-1, 9, -1).reshape(M * N, 1, D)  # [B_sub*9, 1, 64]
+
+            # query = sub_pixel_embs.reshape(M * N, 1, D)  # [B_sub*9, 1, 64]
             kv = sub_all_years_embs.permute(0, 2, 1, 3).reshape(M * N, K, D)  # [B_sub*9, 8, 64]
             sub_pixel_embs, yearly_attn_weight = self.year_infiller(query, kv, kv)  # [B_sub*9, 64]
             sub_pixel_embs = sub_pixel_embs.reshape(M, N, D)  # [B_sub, 9, 64]

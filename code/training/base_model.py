@@ -20,17 +20,19 @@ parser = argparse.ArgumentParser(description="training base model for methane da
 parser.add_argument("--simulated", action="store_true", help="training simulated data or observed data")
 parser.add_argument("--model", type=str, help="Model selection")
 parser.add_argument("--data_type", type=str, default="seq", help="Model selection: random, or seq")
-parser.add_argument("--epoch", type=int, default=100, help="Training epoches")
+parser.add_argument("--epoch", type=int, default=300, help="Training epoches")
 parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 parser.add_argument("--context", type=int, default=4, help="Length of context year as prior knowledge used in hierarchy model")
 parser.add_argument("--dataset", type=str, default="TEM", help="Dataset selection: TEM or MeMo")
+parser.add_argument("--task", type=str, default="temporal", help="Task selection for chamber dataset: temporal or spatial")
+parser.add_argument("--random_seed", type=int, default=42, help="Random seed for spatial split in chamber dataset")
 args = parser.parse_args()
 
 config.num_context_years = args.context
 
 
 logging.basicConfig(
-    filename=f"log/{args.dataset}_{args.data_type}_{args.model}.log" if args.simulated else f"log/{args.dataset}_{args.model}.log", 
+    filename=f"log/{args.dataset}_{args.data_type}_{args.model}.log" if args.simulated else f"log/{args.dataset}_{args.model}_{args.task}.log", 
     filemode="a",
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO 
@@ -58,7 +60,7 @@ elif args.model == 'pslstm':
 elif args.model == 'duet':
     model = DUET(config).to(config.device)
 elif args.model == 'lstm_alphaearth':
-    model = LSTM_AlphaEarth_v2(config).to(config.device)
+    model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
 if args.model == 'hierarchy' and args.data_type == "random" and not args.simulated:
     print("cannot train hierarchy model in random dataset!")
     exit(-1)
@@ -92,7 +94,10 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
             if torch.isnan(batch_X).any():
                 continue
             # print("batch_X shape:", batch_X.shape)
-            _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
+            if args.model == 'lstm_alphaearth':
+                _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
+            else:
+                _, prediction = model(batch_X)
             # print("prediction shape:", prediction.shape)
             # exit()
 
@@ -127,7 +132,10 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
                 all_years_embs = all_years_embs.to(config.device)
                 flag = flag.to(config.device)
                 batch_y = batch_y.to(config.device)
-                _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
+                if args.model == 'lstm_alphaearth':
+                    _, prediction = model(batch_X, pixel_emb, all_years_embs, flag)
+                else:
+                    _, prediction = model(batch_X)
                 all_predictions.append(prediction.cpu().numpy().reshape(-1))
                 all_targets.append(batch_y.cpu().numpy().reshape(-1))
 
@@ -155,7 +163,7 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
                 logger.info(f"New best model saved at epoch {epoch} with R2 = {r2:.4f}")
             else:
                 time.sleep(1)
-                torch.save(record_param, f'../model_save/{args.model}/{args.dataset}_base_obs.pth')
+                torch.save(record_param, f'../model_save/{args.model}/{args.dataset}_{args.task}_obs.pth')
                 logger.info(f"New best model saved at epoch {epoch} with R2 = {r2:.4f}")
 
         else:
@@ -203,12 +211,25 @@ def main():
             # train_dataset = ChamberBaselineDataset(config, mode='train')
             # train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
             # test_dataset = ChamberBaselineDataset(config, mode='test')
-            train_dataset = ChamberAllDataset(config, mode='train')
-            train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
-            test_dataset = ChamberAllDataset(config, mode='test')
-            test_dataset.mean_vals = train_dataset.mean_vals
-            test_dataset.std_vals = train_dataset.std_vals
-            test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
-            best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
+            if args.task == "temporal":
+                train_dataset = ChamberAllDataset(config, mode='train')
+                train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
+                test_dataset = ChamberAllDataset(config, mode='test')
+                test_dataset.mean_vals = train_dataset.mean_vals
+                test_dataset.std_vals = train_dataset.std_vals
+                test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
+                best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
+                print(f"temporal Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+            elif args.task == "spatial":
+                for seed in [args.random_seed]: #[42, 123, 456]
+                    train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', random_seed=seed)
+                    test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', random_seed=seed)
+                    train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
+                    test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
+                    test_dataset.mean_vals = train_dataset.mean_vals
+                    test_dataset.std_vals = train_dataset.std_vals
+                    best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
+                    logger.info(f"Random seed {seed} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+                    print(f"Random seed {seed} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
 if __name__ == "__main__":
     main()

@@ -56,7 +56,7 @@ def prepare_tem_data(tem_dir, year_range, input_vars=slice(0, 3)):
     return X, Y
 
 
-def prepare_chamber_data(chamber_dir, station_indices=None):
+def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3)):
     """加载Chamber数据，可选按station_indices过滤"""
     train_x = np.load(os.path.join(chamber_dir, "train_data_x.npy"))
     train_y = np.load(os.path.join(chamber_dir, "train_data_y.npy"))
@@ -69,6 +69,8 @@ def prepare_chamber_data(chamber_dir, station_indices=None):
     if station_indices is not None:
         X = X[station_indices]
         Y = Y[station_indices]
+    
+    X = X[:, :, input_vars]  # Select input variables
 
     return X, Y
 
@@ -151,7 +153,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     os.makedirs(save_dir, exist_ok=True)
 
     # Hyperparams
-    input_size = 22   # (time, lat, lon) + 19 vars
+    default_input_vars = slice(3, 22)  # Use all 19 driver vars by default
+    input_size = default_input_vars.stop - default_input_vars.start   # (time, lat, lon) + 19 vars
     hidden_size = 128
     num_layers = 3
     output_size = 1
@@ -163,7 +166,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # =============================================
     # 1. Load all chamber data (for split computation)
     # =============================================
-    chamber_x_all, chamber_y_all = prepare_chamber_data(chamber_dir)
+    chamber_x_all, chamber_y_all = prepare_chamber_data(chamber_dir, input_vars=default_input_vars)
     n_stations = chamber_x_all.shape[0]
 
     # =============================================
@@ -226,7 +229,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # 5. Phase 1: Pretrain on TEM
     # =============================================
     logger.info("Phase 1: Pretraining on TEM data...")
-    tem_x, tem_y = prepare_tem_data(tem_dir, tem_train_years, input_vars=slice(0, 22))
+    tem_x, tem_y = prepare_tem_data(tem_dir, tem_train_years, input_vars=default_input_vars)
     tem_dataset = BaselineDataset(tem_x, tem_y, x_mean, x_std, y_mean, y_std)
     tem_loader = DataLoader(tem_dataset, batch_size=batch_size, shuffle=True,
                             num_workers=0, drop_last=True)
