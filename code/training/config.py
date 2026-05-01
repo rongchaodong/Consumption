@@ -41,7 +41,7 @@ class Config:
 
         # TimeMixer
         self.down_sampling_window = 2   # default is 2
-        self.channel_independence = 0   # 0: False 17->1，1: True 17->17, indenpendent processing per channel
+        self.channel_independence = 0   # 0: False 17->1, 1: True 17->17, independent processing per channel
         self.moving_avg = 25            # daily data is 30 to divide the 365 into nearly 12 months
         
         self.down_sampling_layers = 3   # (365 -> 182 -> 91 -> 45)

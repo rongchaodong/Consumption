@@ -122,7 +122,7 @@ class SIREN(nn.Module):
             
         self.final_linear = nn.Linear(hidden_features, out_features)
         
-        # 最后一层特殊初始化
+        # Special initialization for the final layer
         with torch.no_grad():
             self.final_linear.weight.uniform_(-np.sqrt(6 / hidden_features) / hidden_omega_0, 
                                               np.sqrt(6 / hidden_features) / hidden_omega_0)

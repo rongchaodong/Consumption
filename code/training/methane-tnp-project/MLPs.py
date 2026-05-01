@@ -160,9 +160,9 @@ class SpatioTemporalEmbedding(nn.Module):
         x: (..., 3) — (time, lat, lon)
         Returns: (..., d_model)
         """
-        original_shape = x.shape[:-1]  # 记住除最后一维外的shape
+        original_shape = x.shape[:-1]  # remember shape excluding last dimension
         
-        time_feat = x[..., 0:1]    # (..., 1) — 保持维度不降
+        time_feat = x[..., 0:1]    # (..., 1) — keep dimension from being reduced
         spatial_feat = x[..., 1:3]  # (..., 2) = (lat, lon)
         
         time_emb = self.time_embedding(time_feat)        # (..., 2*L)

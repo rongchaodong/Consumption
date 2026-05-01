@@ -54,12 +54,12 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=1024, batch_size=4,
-            year_range=(1979, 2014),   # 训练: 1979-2013
+            year_range=(1979, 2014),   # training: 1979-2013
             tem_input_vars=slice(0, d_x)
         )
         testing_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=4,
-            year_range=(2014, 2019),   # 测试: 2014-2018
+            year_range=(2014, 2019),   # testing: 2014-2018
             tem_input_vars=slice(0, d_x)
         )
     elif scenario == 'spatial_random':

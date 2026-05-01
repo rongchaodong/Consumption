@@ -495,7 +495,7 @@ if __name__ == "__main__":
 
     import numpy as np
     import matplotlib.pyplot as plt
-    # 取所有站点的lat/lon（用第一个有效月份）
+    # Get lat/lon for all stations (using the first valid month)
     lats = []
     lons = []
     for sid in range(gen.n_chamber):
@@ -515,7 +515,7 @@ if __name__ == "__main__":
     ax.set_title(f'Chamber Station Distribution ({len(lats)} stations)')
     ax.grid(True, alpha=0.3)
 
-    # 标注各区域站点数量
+    # Annotate station counts per region
     for name, lat_range, lon_range in [
         ('North America', (15, 75), (-170, -50)),
         ('South America', (-60, 15), (-90, -30)),

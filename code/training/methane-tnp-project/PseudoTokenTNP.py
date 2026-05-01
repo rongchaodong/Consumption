@@ -595,13 +595,13 @@ class PseudoTokenGridEncoder(nn.Module):
 
         # Check whether to coarsen grid.
         if self.grid_shape is not None:
-            # 不要concat原始grid到off-grid！
-            # 而是：先coarsen原始grid的tokens作为初始pseudo-token值
+            # Do not concatenate original grid to off-grid!
+            # Instead: first coarsen the original grid tokens as initial pseudo-token values
             
-            # Coarsen坐标grid → (B, 32, 64, 3)
+            # Coarsen coordinate grid → (B, 32, 64, 3)
             x_grid = self.coarsen_fn(x_grid, output_grid=self.grid_shape)
             
-            # Coarsen z_grid作为pseudo-token的初始值 → (B, 32, 64, D)
+            # Coarsen z_grid as initial pseudo-token values → (B, 32, 64, D)
             if z_grid is not None:
                 z0_grid = self.coarsen_fn(z_grid, output_grid=self.grid_shape)
             else:
@@ -611,7 +611,7 @@ class PseudoTokenGridEncoder(nn.Module):
                     b=x.shape[0],
                 )
             
-            # 加上learnable latent (残差连接)
+            # Add learnable latent (residual connection)
             z0_grid = z0_grid + einops.repeat(
                 self.latent,
                 "n0 n1 e -> b n0 n1 e",
@@ -631,8 +631,8 @@ class PseudoTokenGridEncoder(nn.Module):
         if x.shape[1] == 0:
             # for inference when there are no off-grid points, skip MHCA and return initial grid tokens
             return x_grid, z0_grid
-        # 现在 x 只有off-grid点（几百个chamber站点），不是20万个
-        # mhca_to_grid: 每个coarsened grid token attend最近的off-grid点
+        # Now x only has off-grid points (a few hundred chamber stations), not 200,000
+        # mhca_to_grid: each coarsened grid token attends to the nearest off-grid points
         z_grid = mhca_to_grid(x, z, x_grid, z_grid, z0_grid, self.transformer_encoder)
 
         return x_grid, z_grid
