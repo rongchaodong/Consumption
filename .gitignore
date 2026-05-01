@@ -8,3 +8,5 @@ __pycache__/
 figures/
 checkpoints/
 logs/
+xlstm/
+.vscode/
