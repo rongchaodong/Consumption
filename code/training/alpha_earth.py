@@ -13,17 +13,17 @@ class TemporalEmbeddingInfiller(nn.Module):
         
     def forward(self, target_years, known_years, known_embs):
         """
-        target_years: [B] — 要预测的年份
-        known_years: [B, K] — 已知年份 (K个)
-        known_embs: [B, K, 64] — 已知embedding
+        target_years: [B] — years to predict
+        known_years: [B, K] — known years (K years)
+        known_embs: [B, K, 64] — known embeddings
         """
         q = self.year_embed(target_years - self.year_offset).unsqueeze(1)  # [B,1,D]
         k_time = self.year_embed(known_years - self.year_offset)  # [B,K,D]
         
-        # Key融合时间信息和embedding信息
+        # Key fuses temporal and embedding information
         kv = k_time + known_embs  # [B,K,D]
         
-        out, attn_weights = self.cross_attn(q, kv, known_embs)  # value还是原始embedding
+        out, attn_weights = self.cross_attn(q, kv, known_embs)  # value is still the original embedding
         return self.norm(out.squeeze(1))  # [B, 64]
 
 
@@ -36,7 +36,7 @@ class LSTM_AlphaEarth_v2(nn.Module):
         hidden = configs.hidden_size
         
         if use_spatial_attn:
-            # 后续实验用
+            # for future experiments
             self.spatial_attn = nn.MultiheadAttention(emb_dim, num_heads=4, batch_first=True)
             self.norm = nn.LayerNorm(emb_dim)
         

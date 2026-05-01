@@ -141,7 +141,7 @@ if args.model == 'hierarchy' and args.data_type == "random" and not args.simulat
 optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
 total_params = sum(p.numel() for p in model.parameters())
-print(f"模型 {args.model} 的参数量为: {total_params}")
+print(f"Model {args.model} has {total_params} parameters")
 
 def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: DataLoader):
     #hyperparameter
@@ -241,7 +241,7 @@ def hierarchy_train(epoches : int, train_dataloader: DataLoader, test_dataloader
             # print("prediction shape:", prediction.shape)
             # print("batch_y shape:", batch_y.shape)
 
-            loss = criterion(prediction, batch_y)  # 保证 shape: [B, 1]
+            loss = criterion(prediction, batch_y)  # ensure shape: [B, 1]
 
             optimizer.zero_grad()
             loss.backward()

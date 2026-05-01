@@ -41,7 +41,7 @@ class BaselineDataset(Dataset):
 
 
 def prepare_tem_data(tem_dir, year_range, input_vars=slice(0, 3)):
-    """加载TEM数据并展平成 (N_points, 12, V) 格式"""
+    """Load TEM data and flatten to (N_points, 12, V) format"""
     all_x = []
     all_y = []
     for year in range(year_range[0], year_range[1]):
@@ -57,7 +57,7 @@ def prepare_tem_data(tem_dir, year_range, input_vars=slice(0, 3)):
 
 
 def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3)):
-    """加载Chamber数据，可选按station_indices过滤"""
+    """Load Chamber data, optionally filtered by station_indices"""
     train_x = np.load(os.path.join(chamber_dir, "train_data_x.npy"))
     train_y = np.load(os.path.join(chamber_dir, "train_data_y.npy"))
     test_x = np.load(os.path.join(chamber_dir, "test_data_x.npy"))
@@ -77,7 +77,7 @@ def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 
 
 def get_station_splits(n_stations, scenario, spatial_seed=42, train_ratio=0.8,
                        chamber_x=None, test_region='europe'):
-    """返回 train_ids, test_ids"""
+    """Return train_ids, test_ids"""
     regions = {
         'north_america': ((15, 75), (-170, -50)),
         'south_america': ((-60, 15), (-90, -30)),
@@ -119,7 +119,7 @@ def get_station_splits(n_stations, scenario, spatial_seed=42, train_ratio=0.8,
 
 
 def get_temporal_splits(chamber_x, train_year_range=(1979, 2014), test_year_range=(2014, 2019)):
-    """按年份分train/test站点索引"""
+    """Split train/test station indices by year"""
     n = chamber_x.shape[0]
     train_ids = []
     test_ids = []

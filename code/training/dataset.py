@@ -624,7 +624,7 @@ class ChamberAllDataset(Dataset):
         
         data_dir = '../../data_processed/chamber/all/'
         
-        # ---- 加载像素级embedding ----
+        # ---- Load pixel-level embeddings ----
         import pandas as pd
         alphaearth_df = pd.read_csv(
             f'../../Dataset/driver/AlphaEarth_Annual_{grid_size}x{grid_size}_10m.csv'
@@ -648,7 +648,7 @@ class ChamberAllDataset(Dataset):
         
         self.pixel_emb_dict = raw_dict
         
-        # 每个站点的跨年均值，用于2017前fallback
+        # Cross-year mean for each site, used as fallback before 2017
         site_embs = {}
         for (site, year), arr in self.pixel_emb_dict.items():
             if site not in site_embs:
@@ -710,7 +710,7 @@ class ChamberAllDataset(Dataset):
             self.mean_vals = None
             self.std_vals = None
         
-        # 提取 site/year
+        # Extract site/year
         self.samples = []
         for i in range(len(self.x_data)):
             x_raw = self.x_data[i]
@@ -722,7 +722,7 @@ class ChamberAllDataset(Dataset):
             site_key = f"{lat:.4f}_{lon:.4f}"
             self.samples.append((site_key, year))
         
-        # 统计
+        # Statistics
         n_exact = n_fallback = n_missing = 0
         for site, year in self.samples:
             # sk = f"{float(site.split('_')[0]):.4f}_{float(site.split('_')[1]):.4f}"

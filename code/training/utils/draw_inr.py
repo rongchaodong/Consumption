@@ -4,11 +4,11 @@ import matplotlib.pyplot as plt
 import matplotlib as mpl
 from INR import FourierFeatureMLP, SIREN
 
-# 设置风格，让图更好看
+# Set style for better visualization
 mpl.style.use('seaborn-v0_8-whitegrid')
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-model_path = 'best_inr_fourier_mlp.pth' # 你保存的模型路径
+model_path = 'best_inr_fourier_mlp.pth' # path to your saved model
 
 LAT_MIN_TRAIN, LAT_MAX_TRAIN = -89.5, 90.0
 LON_MIN_TRAIN, LON_MAX_TRAIN = -180.0, 179.5
@@ -37,46 +37,46 @@ model.load_state_dict(torch.load(model_path, map_location=device, weights_only=T
 model.eval() 
 
 query_year = 1979
-query_month = 1 # 七月
+query_month = 1 # July
 
-print(f"正在生成 {query_year}年 {query_month}月 的可视化地图...")
+print(f"Generating visualization map for {query_year}/{query_month}...")
 
-# 创建高分辨率的绘图网格 (比如 0.5 度分辨率)
+# Create high-resolution plotting grid (e.g. 0.5 degree resolution)
 plot_lats = np.linspace(LAT_MIN_TRAIN, LAT_MAX_TRAIN, 360)
 plot_lons = np.linspace(LON_MIN_TRAIN, LON_MAX_TRAIN, 720)
 lon_grid, lat_grid = np.meshgrid(plot_lons, plot_lats)
 H, W = lat_grid.shape
 
-# 打平用于输入网络
+# Flatten for network input
 flat_lats = lat_grid.flatten()
 flat_lons = lon_grid.flatten()
 N_points = len(flat_lats)
 
-# --- 坐标归一化到 [-1, 1] ---
+# --- Normalize coordinates to [-1, 1] ---
 norm_lat = (flat_lats - LAT_MIN_TRAIN) / (LAT_MAX_TRAIN - LAT_MIN_TRAIN) * 2 - 1
 norm_lon = (flat_lons - LON_MIN_TRAIN) / (LON_MAX_TRAIN - LON_MIN_TRAIN) * 2 - 1
 norm_year = np.full(N_points, (query_year - YEAR_MIN_TRAIN) / (YEAR_MAX_TRAIN - YEAR_MIN_TRAIN) * 2 - 1)
 norm_month = np.full(N_points, (query_month - MONTH_MIN) / (MONTH_MAX - MONTH_MIN) * 2 - 1)
 
-# 堆叠成 (N_points, 4) 的输入张量
+# Stack into (N_points, 4) input tensor
 input_coords = np.stack([norm_lat, norm_lon, norm_year, norm_month], axis=-1)
 input_tensor = torch.tensor(input_coords, dtype=torch.float32).to(device)
 
 with torch.no_grad():
-    # INR 模型是个“函数”，输入坐标，直接吐出物理量
+    # The INR model is a "function" that takes coordinates and directly outputs physical quantities
     # predictions shape: (N_points, num_features)
     predictions_tensor = model(input_tensor)
     predictions_np = predictions_tensor.cpu().numpy()
 
-# --- Target 反归一化 (Inverse Transform) ---
+# --- Target inverse normalization (Inverse Transform) ---
 if TARGET_MEAN is not None and TARGET_STD is not None:
-    print("正在执行 Target 反归一化...")
+    print("Performing target inverse normalization...")
     # real_y = y_norm * std + mean
     predictions_np = predictions_np * TARGET_STD + TARGET_MEAN
 else:
-    print("未检测到 Target 归一化参数，显示原始模型输出。")
+    print("No target normalization parameters detected, displaying raw model output.")
 
-# 重塑回网格形状 (H, W, num_features)
+# Reshape back to grid shape (H, W, num_features)
 predicted_grids = predictions_np.reshape(H, W, -1)
 
 import xarray as xr
@@ -109,27 +109,27 @@ predicted_grids[mask_tem.reshape(360, 720)] = np.nan
 
 num_targets = len(target_names)
 fig, axes = plt.subplots(nrows=num_targets, ncols=1, figsize=(10, 5 * num_targets), dpi=120)
-if num_targets == 1: axes = [axes] # 确保 axes 是列表
+if num_targets == 1: axes = [axes] # ensure axes is a list
 
 for i, ax in enumerate(axes):
     feature_grid = predicted_grids[:, :, i]
     
-    # 选择合适的 colormap，温度可以用 'coolwarm' 或 'magma'，降水用 'viridis' 或 'Blues'
+    # Choose appropriate colormap: 'coolwarm' or 'magma' for temperature, 'viridis' or 'Blues' for precipitation
     cmap = 'coolwarm' if 'TAIR' in target_names[i] or 'Temp' in target_names[i] else 'viridis'
     
-    # 使用 pcolormesh 绘制热力图
-    # 注意：pcolormesh 需要网格边界，这里用简单的近似
+    # Use pcolormesh to plot heatmap
+    # Note: pcolormesh requires grid boundaries, using a simple approximation here
     im = ax.pcolormesh(lon_grid, lat_grid, feature_grid, cmap=cmap, shading='auto')
     
     ax.set_title(f"INR Prediction: {target_names[i]} - {query_year}/{query_month}")
     ax.set_xlabel("Longitude")
     ax.set_ylabel("Latitude")
-    ax.axis('scaled') # 保证地图比例正确
+    ax.axis('scaled') # ensure correct map aspect ratio
     
-    # 添加 colorbar
+    # Add colorbar
     cbar = fig.colorbar(im, ax=ax, orientation='vertical', fraction=0.025, pad=0.04)
     cbar.set_label(target_names[i])
 
 plt.tight_layout()
 plt.savefig(f"inr_visualization_{query_year}_{query_month}.png", dpi=120)
-print("可视化完成！")
+print("Visualization complete!")

@@ -18,26 +18,26 @@ def temporal_predict_all_stations(model, gen, device, year_filter=None,
                          target_station_ids=None, context_station_ids=None,
                          two_stage=True):
     """
-    新增: two_stage 模式。
-    - Stage 1: no_context=True 跑一遍，收集所有(sid, month)的预测值
-    - Stage 2: 用stage 1的预测作为伪context再跑一遍
+    Added: two_stage mode.
+    - Stage 1: run with no_context=True once, collecting all (sid, month) predictions
+    - Stage 2: run again using stage 1 predictions as pseudo-context
     """
     n_stations = gen.n_chamber
     model.eval()
 
     # ===========================================================
-    # Stage 1: 收集所有站点的伪context (only if two_stage=True)
+    # Stage 1: collect pseudo-context for all stations (only if two_stage=True)
     # ===========================================================
     pseudo_context = None
     if two_stage:
         print("=== Stage 1: collecting pseudo-context predictions ===")
-        # pseudo_x[sid, month] = (time, lat, lon, ...) 即 cx[sid] 的当月切片
+        # pseudo_x[sid, month] = (time, lat, lon, ...) i.e. the current month slice of cx[sid]
         # pseudo_y[sid, month] = stage 1 predicted methane (normalized)
         pseudo_y = np.full((n_stations, 12), np.nan, dtype=np.float32)
 
         with torch.no_grad():
             for sid in range(n_stations):
-                # 推算年份（同原逻辑）
+                # Infer year (same logic as before)
                 time_vals = gen.chamber_x[sid, :, 0]
                 first_valid = np.where(~np.isnan(time_vals))[0]
                 if len(first_valid) == 0:
@@ -58,7 +58,7 @@ def temporal_predict_all_stations(model, gen, device, year_filter=None,
                     chamber_x_month = np.nan_to_num(gen.chamber_x[:, month, :], nan=0.0)
                     cx = gen._norm_chamber_x(chamber_x_month)
 
-                    # Stage 1: 完全无context
+                    # Stage 1: completely no context
                     n_features = cx.shape[-1]
                     xc_off = torch.zeros(1, 0, n_features).to(device)
                     yc_off = torch.zeros(1, 0, 1).to(device)
@@ -75,7 +75,7 @@ def temporal_predict_all_stations(model, gen, device, year_filter=None,
         print("Stage 1 done. Starting Stage 2...")
 
     # ===========================================================
-    # Stage 2 (or normal mode): 评估目标站点
+    # Stage 2 (or normal mode): evaluate target stations
     # ===========================================================
     results = []
     all_pred = []
@@ -141,12 +141,12 @@ def temporal_predict_all_stations(model, gen, device, year_filter=None,
             cx = gen._norm_chamber_x(chamber_x_month)
             cy = gen._norm_chamber_y(chamber_y_month)
 
-            # ----- 构造context -----
+            # ----- Build context -----
             if two_stage:
-                # 用stage 1的伪预测作为context
-                # context = 所有除当前sid外的、stage 1有效预测的station
+                # Use stage 1 pseudo-predictions as context
+                # context = all stations except current sid with valid stage 1 predictions
                 pseudo_valid = ~torch.isnan(pseudo_y_tensor[:, month])  # (N,)
-                pseudo_valid[sid] = False  # 排除target自己
+                pseudo_valid[sid] = False  # exclude the target itself
                 if context_station_ids is not None:
                     ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
                     ctx_mask[context_station_ids] = True
@@ -192,7 +192,7 @@ def temporal_predict_all_stations(model, gen, device, year_filter=None,
                 all_pred.append(pred_val)
                 all_true.append(true_val)
 
-        # 后面per-station metrics和results.append逻辑跟原来完全一样
+        # The per-station metrics and results.append logic below is identical to before
         preds_12 = np.array(preds_12)
         trues_12 = np.array(trues_12)
         stds_12 = np.array(stds_12)
@@ -231,21 +231,21 @@ def predict_all_stations(model, gen, device, year_filter=None,
                          target_station_ids=None, context_station_ids=None,
                          no_context=False):
     """
-    对所有站点（或指定年份范围的站点）做逐站点12月预测。
+    Predict all 12 months for each station (or stations in a specified year range).
     
     Args:
-        model: 训练好的模型
-        gen: data generator (需要加载完整数据用于归一化和TEM)
+        model: trained model
+        gen: data generator (needs full data loaded for normalization and TEM)
         device: cuda/cpu
-        year_filter: (min_year, max_year) tuple, 只评估该范围内的站点。None=全部
-        target_station_ids: 只评估这些站点作为target。None=全部
-        context_station_ids: 只用这些站点作为context。None=除target外全部
-        no_context: 如果True，不使用任何off-grid context（只用TEM grid）
+        year_filter: (min_year, max_year) tuple, only evaluate stations in this range. None=all
+        target_station_ids: only evaluate these stations as targets. None=all
+        context_station_ids: only use these stations as context. None=all except target
+        no_context: if True, do not use any off-grid context (only TEM grid)
     
     Returns:
-        results: list of dict, 每个站点一个dict包含预测、真实值、指标等
-        all_pred: 所有有效预测值 (denormalized)
-        all_true: 所有有效真实值 (denormalized)
+        results: list of dict, one dict per station containing predictions, true values, metrics, etc.
+        all_pred: all valid predicted values (denormalized)
+        all_true: all valid true values (denormalized)
     """
     n_stations = gen.n_chamber
     model.eval()
@@ -262,7 +262,7 @@ def predict_all_stations(model, gen, device, year_filter=None,
         eval_sids = list(range(n_stations))
 
     for sid in eval_sids:
-        # --- 从时间变量推算年份 ---
+        # --- Infer year from time variable ---
         time_vals = gen.chamber_x[sid, :, 0]
         first_valid = np.where(~np.isnan(time_vals))[0]
         if len(first_valid) == 0:
@@ -272,15 +272,15 @@ def predict_all_stations(model, gen, device, year_filter=None,
         sample_time = time_vals[first_valid[0]]
         year, _ = time_feature_to_year_month(sample_time)
 
-        # 年份过滤
+        # Year filter
         if year_filter is not None:
             if year < year_filter[0] or year > year_filter[1]:
                 skipped += 1
                 continue
 
-        # TEM年份范围检查
+        # TEM year range check
         if year < gen.year_start or year >= gen.year_end:
-            # 如果gen没有这个年份的TEM，需要用完整gen
+            # If gen does not have TEM for this year, need to use the full gen
             skipped += 1
             continue
 
@@ -332,7 +332,7 @@ def predict_all_stations(model, gen, device, year_filter=None,
                 if context_station_ids is not None:
                     ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
                     ctx_mask[context_station_ids] = True
-                    ctx_mask[sid] = False  # 永远不能把target自己放进context
+                    ctx_mask[sid] = False  # never put the target itself in context
                     context_mask = ctx_mask & torch.as_tensor(valid_all)
                 else:
                     context_mask = other_mask & torch.as_tensor(valid_all)
@@ -399,7 +399,7 @@ def predict_all_stations(model, gen, device, year_filter=None,
 
 
 def compute_overall_metrics(all_pred, all_true):
-    """计算overall R2, RMSE, NRMSE"""
+    """Compute overall R2, RMSE, NRMSE"""
     mask = ~np.isnan(all_true) & ~np.isnan(all_pred)
     rmse = np.sqrt(mean_squared_error(all_true[mask], all_pred[mask]))
     nrmse = rmse / np.mean(all_true[mask])
@@ -408,7 +408,7 @@ def compute_overall_metrics(all_pred, all_true):
 
 
 def plot_station(result, save_dir):
-    """画单个站点的12月预测图"""
+    """Plot 12-month prediction for a single station"""
     fig, ax = plt.subplots(figsize=(10, 5))
     months = np.arange(1, 13)
     valid = result['valid']
@@ -439,7 +439,7 @@ def plot_station(result, save_dir):
 
 
 def plot_overall_scatter(all_pred, all_true, r2, rmse, save_path):
-    """画overall scatter图"""
+    """Plot overall scatter plot"""
     fig, ax = plt.subplots(figsize=(7, 7))
     ax.scatter(all_true, all_pred, alpha=0.3, s=10, c='steelblue')
     vmin = min(all_true.min(), all_pred.min())
@@ -466,13 +466,13 @@ def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     save_dir = "./figures/temporal_extrapolation_with_vars"
     os.makedirs(save_dir, exist_ok=True)
 
-    # 加载完整数据 (需要2014-2018的TEM)
+    # Load full data (needs TEM for 2014-2018)
     gen = MethaneTNPDataGenerator(
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
         tem_input_vars=slice(0, 22),
-        year_range=(1979, 2019),  # 加载完整TEM用于评估
+        year_range=(1979, 2019),  # Load full TEM for evaluation
     )
 
     model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
@@ -496,19 +496,19 @@ def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
 
-    # 画每个站点的图
+    # Plot each station
     for res in results:
         if not np.isnan(res['r2']):
             plot_station(res, save_dir)
 
-    # # 画overall scatter
+    # # Plot overall scatter
     # plot_overall_scatter(all_pred, all_true, r2, rmse,
     #                      os.path.join(save_dir, 'overall_scatter.png'))
     # print(f"Figures saved to {save_dir}/")
 
 
 def eval_all_stations(checkpoint_path="./checkpoints/best_model.pt"):
-    """评估所有站点（不做train/test区分）"""
+    """Evaluate all stations (without train/test split)"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     save_dir = "./figures/all_stations"
     os.makedirs(save_dir, exist_ok=True)
@@ -550,7 +550,7 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
     save_dir = "./figures/spatial_random_allvars"
     os.makedirs(save_dir, exist_ok=True)
 
-    # 加载全部数据
+    # Load all data
     gen = MethaneTNPDataGenerator(
         samples_per_epoch=256, batch_size=4,
         chamber_dir="../../../data_processed/chamber/all/",
@@ -562,7 +562,7 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
     model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
-    # 用同一个seed做split
+    # Use the same seed for splitting
     rng = np.random.RandomState(spatial_seed)
     perm = rng.permutation(gen.n_chamber)
     n_train = int(train_ratio * gen.n_chamber)
@@ -575,7 +575,7 @@ def eval_spatial_random(checkpoint_path="./checkpoints/best_model.pt",
         model, gen, device,
         year_filter=None,
         target_station_ids=test_ids,
-        context_station_ids=train_ids,  # context只用训练集站点
+        context_station_ids=train_ids,  # context uses training set stations only
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
@@ -610,7 +610,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
 
-    # 按区域分
+    # Split by region
     regions = {
         'north_america': ((15, 75), (-170, -50)),
         'south_america': ((-60, 15), (-90, -30)),
