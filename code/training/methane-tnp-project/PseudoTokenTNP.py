@@ -288,7 +288,7 @@ def nearest_gridded_neighbours(
     x_grid: torch.Tensor,
     k: int = 1,
     roll_dims: Optional[Tuple[int, ...]] = None,
-    spatial_dims: Optional[Tuple[int, ...]] = (1, 2),
+    spatial_dims: Optional[Tuple[int, ...]] = (0, 1, 2),
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     grid_shape = torch.as_tensor(x_grid.shape[1:-1], device=x.device)
     x_grid_flat, _ = flatten_grid(x_grid)
@@ -567,7 +567,7 @@ def mhca_to_grid(
     return z_grid
 
 class PseudoTokenGridEncoder(nn.Module):
-    def __init__(self, d_model=128, num_heads=8, num_layers=3, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None):
+    def __init__(self, d_model=128, num_heads=8, num_layers=3, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None, ignore_dims_in_coarsen: Optional[Tuple[int, ...]] = None,):
         super().__init__()
 
         if grid_shape is None:
@@ -580,6 +580,7 @@ class PseudoTokenGridEncoder(nn.Module):
 
         self.grid_shape = tuple(grid_shape) if grid_shape is not None else None
         self.coarsen_fn = coarsen_fn
+        self.ignore_dims_in_coarsen = ignore_dims_in_coarsen
 
         self.transformer_encoder = nn.ModuleList([
             MHCALayer(d_model, num_heads) for _ in range(num_layers)
@@ -599,24 +600,39 @@ class PseudoTokenGridEncoder(nn.Module):
             # Instead: first coarsen the original grid tokens as initial pseudo-token values
             
             # Coarsen coordinate grid → (B, 32, 64, 3)
-            x_grid = self.coarsen_fn(x_grid, output_grid=self.grid_shape)
+            x_grid = self.coarsen_fn(x_grid, output_grid=self.grid_shape, ignore_dims=self.ignore_dims_in_coarsen)
             
             # Coarsen z_grid as initial pseudo-token values → (B, 32, 64, D)
             if z_grid is not None:
-                z0_grid = self.coarsen_fn(z_grid, output_grid=self.grid_shape)
+                z0_grid = self.coarsen_fn(z_grid, output_grid=self.grid_shape, ignore_dims=self.ignore_dims_in_coarsen)
             else:
-                z0_grid = einops.repeat(
+                # For 3D: latent is (T, H, W, D)
+                if len(self.grid_shape) == 3:
+                    z0_grid = einops.repeat(
+                        self.latent,
+                        "n0 n1 n2 e -> b n0 n1 n2 e",
+                        b=x.shape[0],
+                    )
+                elif len(self.grid_shape) == 2:
+                    z0_grid = einops.repeat(
+                        self.latent,
+                        "n0 n1 e -> b n0 n1 e",
+                        b=x.shape[0],
+                    )
+            
+            # Add learnable latent (residual connection)
+            if len(self.grid_shape) == 3:
+                z0_grid = z0_grid + einops.repeat(
+                    self.latent,
+                    "n0 n1 n2 e -> b n0 n1 n2 e",
+                    b=x.shape[0],
+                )
+            elif len(self.grid_shape) == 2:
+                z0_grid = z0_grid + einops.repeat(
                     self.latent,
                     "n0 n1 e -> b n0 n1 e",
                     b=x.shape[0],
                 )
-            
-            # Add learnable latent (residual connection)
-            z0_grid = z0_grid + einops.repeat(
-                self.latent,
-                "n0 n1 e -> b n0 n1 e",
-                b=x.shape[0],
-            )
         else:
             grid_shape = x_grid.shape[1:-1]
             grid_str = " ".join([f"n{i}" for i in range(len(grid_shape))])
@@ -637,9 +653,114 @@ class PseudoTokenGridEncoder(nn.Module):
 
         return x_grid, z_grid
 
-class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False):
+class Swin3DProcessor(nn.Module):
+    """
+    3D Swin Transformer processor for time-space gridded pseudo-tokens.
+    
+    Input/Output: (B, T, H, W, D)
+    
+    Each layer:
+    - Partition grid into windows of size (Wt, Wh, Ww)
+    - Self-attention within each window
+    - Alternate between non-shifted and shifted (by half window) windows
+    """
+    
+    def __init__(
+        self,
+        d_model: int = 128,
+        n_heads: int = 8,
+        n_layers: int = 5,
+        window_size: Tuple[int, int, int] = (4, 8, 8),
+        shift_size: Optional[Tuple[int, int, int]] = None,
+    ):
         super().__init__()
+        self.window_size = window_size
+        if shift_size is None:
+            shift_size = tuple(w // 2 for w in window_size)
+        self.shift_size = shift_size
+        
+        # Alternate: even layers no shift, odd layers shift
+        self.layers = nn.ModuleList([
+            MHSALayer(d_model, n_heads) for _ in range(n_layers)
+        ])
+        self.shift_flags = [i % 2 == 1 for i in range(n_layers)]
+    
+    def window_partition(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Input:  (B, T, H, W, D)
+        Output: (B * num_windows, window_volume, D)
+        where num_windows = (T/Wt) * (H/Wh) * (W/Ww)
+              window_volume = Wt * Wh * Ww
+        """
+        B, T, H, W, D = x.shape
+        Wt, Wh, Ww = self.window_size
+        
+        # (B, T/Wt, Wt, H/Wh, Wh, W/Ww, Ww, D)
+        x = x.reshape(B, T // Wt, Wt, H // Wh, Wh, W // Ww, Ww, D)
+        # (B, T/Wt, H/Wh, W/Ww, Wt, Wh, Ww, D)
+        x = x.permute(0, 1, 3, 5, 2, 4, 6, 7).contiguous()
+        # (B * num_windows, Wt*Wh*Ww, D)
+        x = x.reshape(-1, Wt * Wh * Ww, D)
+        return x
+    
+    def window_reverse(self, x: torch.Tensor, T: int, H: int, W: int) -> torch.Tensor:
+        """
+        Input:  (B * num_windows, window_volume, D)
+        Output: (B, T, H, W, D)
+        """
+        Wt, Wh, Ww = self.window_size
+        B = x.shape[0] // ((T // Wt) * (H // Wh) * (W // Ww))
+        D = x.shape[-1]
+        
+        # (B, T/Wt, H/Wh, W/Ww, Wt, Wh, Ww, D)
+        x = x.reshape(B, T // Wt, H // Wh, W // Ww, Wt, Wh, Ww, D)
+        # (B, T/Wt, Wt, H/Wh, Wh, W/Ww, Ww, D)
+        x = x.permute(0, 1, 4, 2, 5, 3, 6, 7).contiguous()
+        # (B, T, H, W, D)
+        x = x.reshape(B, T, H, W, D)
+        return x
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, T, H, W, D)
+        """
+        B, T, H, W, D = x.shape
+        Wt, Wh, Ww = self.window_size
+        St, Sh, Sw = self.shift_size
+        
+        # Verify shapes are divisible
+        assert T % Wt == 0 and H % Wh == 0 and W % Ww == 0, \
+            f"Grid shape ({T},{H},{W}) must be divisible by window size {self.window_size}"
+        
+        for layer_idx, layer in enumerate(self.layers):
+            shift = self.shift_flags[layer_idx]
+            
+            # Cyclic shift if needed
+            if shift:
+                x = torch.roll(x, shifts=(-St, -Sh, -Sw), dims=(1, 2, 3))
+            
+            # Partition into windows
+            x_windows = self.window_partition(x)  # (B*num_windows, Wt*Wh*Ww, D)
+            
+            # Self-attention within each window
+            x_windows = layer(x_windows)
+            
+            # Reverse window partition
+            x = self.window_reverse(x_windows, T, H, W)  # (B, T, H, W, D)
+            
+            # Reverse cyclic shift
+            if shift:
+                x = torch.roll(x, shifts=(St, Sh, Sw), dims=(1, 2, 3))
+        
+        return x
+
+class PseudoTokenTNP(nn.Module):
+    def __init__(self, d_x=3, d_y=1, d_model=128, coarse_grid_shape=(12, 32, 64),  # (T, H, W) for 3D
+                 window_size=(4, 8, 8), n_swin_layers=5, 
+                 use_spatiotemporal_embedding=True, driver_aware_search=False, use_driver_consistency=False):
+        super().__init__()
+        self.use_driver_consistency = use_driver_consistency
+
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
@@ -653,7 +774,14 @@ class PseudoTokenTNP(nn.Module):
         self.y_grid_encoder = MLP(grid_dim_y, d_model)
         self.xy_grid_encoder = MLP(2 * d_model, d_model)
 
-        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64),)
+        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=coarse_grid_shape, ignore_dims_in_coarsen=(0,))  # do not coarsen time dimension
+
+        self.swin_processor = Swin3DProcessor(
+            d_model=d_model,
+            n_heads=8,
+            n_layers=n_swin_layers,
+            window_size=window_size,
+        )
         
         self.MHSA_encoder = nn.ModuleList([
             MHSALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
@@ -672,8 +800,8 @@ class PseudoTokenTNP(nn.Module):
         if driver_aware_search:
             spatial_dims = (4, 5, 6, 9, 21)
         else:
-            spatial_dims = (1, 2)  # lat, lon
-        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=9, roll_dims=(-1,), driver_aware_search=driver_aware_search)
+            spatial_dims = (0, 1, 2)  # time, lat, lon
+        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=27, roll_dims=(-1,), driver_aware_search=driver_aware_search)
 
         self.likehood = HeteroscedasticNormalLikelihood()
 
@@ -710,21 +838,26 @@ class PseudoTokenTNP(nn.Module):
 
         # 3. transformer encoder: do the MHSA magic
         # zt = self.MHSA_encoder(zc_grid)
-        zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
-        for layer in self.MHSA_encoder:
-            zc_grid_flat = layer(zc_grid_flat)
-        zc_grid = unflatten_fn(zc_grid_flat)
+        # zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
+        # for layer in self.MHSA_encoder:
+        #     zc_grid_flat = layer(zc_grid_flat)
+        # zc_grid = unflatten_fn(zc_grid_flat)
+
+        zc_grid = self.swin_processor(zc_grid)
 
         # 4. decode to target locations
         # zt = zt[..., -xt.shape[-2] :, :]
         zt = self.decoder(xc_grid, zc_grid, xt, zt)
         distribution = self.likehood(self.output_head(zt))
 
-        driver_distribution = self.likehood(self.driver_head(zt))
-        predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
-        methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
-        
-        return distribution, driver_distribution, methane_from_drivers
+        if self.use_driver_consistency:
+            driver_distribution = self.likehood(self.driver_head(zt))
+            predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
+            methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
+            
+            return distribution, driver_distribution, methane_from_drivers
+    
+        return distribution, None, None
     
 class Likelihood(nn.Module):
     def forward(self, x: torch.Tensor) -> td.Distribution:

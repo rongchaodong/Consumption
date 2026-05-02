@@ -10,18 +10,17 @@ from dataclasses import dataclass
 # Batch dataclass
 # ============================================================
 @dataclass
-class OOTGBatch:
-    x: torch.Tensor
-    y: torch.Tensor
-    xc: torch.Tensor
-    yc: torch.Tensor
-    xt: torch.Tensor
-    yt: torch.Tensor
-    xc_grid: torch.Tensor    # (B, N_lat, N_lon, d_x) — 2D grid coordinates
-    yc_grid: torch.Tensor    # (B, N_lat, N_lon, d_y) — 2D grid values
-    grid_mask: torch.Tensor  # (B, N_lat, N_lon) — True = valid land point
-    vc: torch.Tensor   # (B, max_Nc) context valid mask
-    vt: torch.Tensor   # (B, max_Nt) target valid mask
+class OOTGBatch3D:
+    xc_grid: torch.Tensor   # (B, 12, N_lat, N_lon, n_vars) 3D TEM grid
+    yc_grid: torch.Tensor   # (B, 12, N_lat, N_lon, 1)
+    xc: torch.Tensor        # (B, max_Nc, n_vars)
+    yc: torch.Tensor        # (B, max_Nc, 1)
+    xt: torch.Tensor        # (B, max_Nt, n_vars)
+    yt: torch.Tensor        # (B, max_Nt, 1)
+    vc: torch.Tensor        # (B, max_Nc) bool valid mask
+    vt: torch.Tensor        # (B, max_Nt) bool valid mask
+    grid_mask: torch.Tensor # (B, N_lat, N_lon) land/ocean mask (与时间无关)
+    year_idxs: torch.Tensor # (B,) 每个sample的year index
 
 
 # ============================================================
@@ -296,6 +295,51 @@ class MethaneTNPDataGenerator(IterableDataset):
             ~np.isnan(self.chamber_x).any(axis=2) & ~np.isnan(self.chamber_y),
             dtype=torch.bool
         )  # (1682, 12)
+                
+        # -------------------------------------------------------
+        # 5. Precompute each station's observation year, filter
+        #    out stations outside TEM year range
+        # -------------------------------------------------------
+        # chamber_x[:, 0, 0] is time value of month 0 for each station
+        # time = (year - 1950) * 12 + 1, so year = (time - 1) // 12 + 1950
+        # For stations with NaN in month 0, use first valid month
+        station_years = np.full(self.n_chamber, -1, dtype=np.int64)
+        for sid in range(self.n_chamber):
+            for m in range(12):
+                time_val = self.chamber_x[sid, m, 0]
+                if not np.isnan(time_val):
+                    month_total = int(round(time_val))
+                    station_years[sid] = 1950 + (month_total - 1) // 12
+                    break
+
+        # Filter stations within [year_start, year_end)
+        valid_year_mask = (station_years >= self.year_start) & (station_years < self.year_end)
+        n_before = self.n_chamber
+        keep_idx = np.where(valid_year_mask)[0]
+
+        self.chamber_x = self.chamber_x[keep_idx]
+        self.chamber_y = self.chamber_y[keep_idx]
+        self.chamber_x_normed = self.chamber_x_normed[keep_idx]
+        self.chamber_y_normed = self.chamber_y_normed[keep_idx]
+        self.chamber_valid = self.chamber_valid[keep_idx]
+        self.station_years = station_years[keep_idx]
+        self.n_chamber = len(keep_idx)
+
+        print(f"Filtered chamber: {n_before} → {self.n_chamber} stations "
+            f"(removed {n_before - self.n_chamber} outside year range "
+            f"[{self.year_start}, {self.year_end}))")
+
+        # Build year → station_indices lookup for fast batch sampling
+        self.year_to_stations = {}
+        for yr in range(self.year_start, self.year_end):
+            self.year_to_stations[yr] = np.where(self.station_years == yr)[0]
+            
+        # Print year distribution after filtering
+        # print("Year distribution after filtering:")
+        # for yr in sorted(self.year_to_stations.keys()):
+        #     n = len(self.year_to_stations[yr])
+        #     if n > 0:
+        #         print(f"  {yr}: {n} stations")
 
     # ----------------------------------------------------------
     # Normalisation helpers
@@ -333,7 +377,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.batch_counter = 0
         return self
 
-    def __next__(self) -> OOTGBatch:
+    def __next__(self) -> OOTGBatch3D:
         if self.batch_counter >= self.num_batches:
             raise StopIteration
 
@@ -348,101 +392,94 @@ class MethaneTNPDataGenerator(IterableDataset):
     # ----------------------------------------------------------
     # Core: generate one batch
     # ----------------------------------------------------------
-    def generate_batch(self) -> OOTGBatch:
+    def generate_batch(self) -> OOTGBatch3D:
         bs = self.batch_size
         pc = self.pc_dist.sample().item()
-
+        
         xc_grid_list = []
         yc_grid_list = []
-        xc_list = []
-        yc_list = []
-        xt_list = []
-        yt_list = []
-        vc_list = []
-        vt_list = []
-
-        # Grid mask is the same for all samples (shared across batch)
-        grid_mask_t = torch.as_tensor(self.grid_mask, dtype=torch.bool)  # (N_lat, N_lon)
-
+        xc_list, yc_list = [], []
+        xt_list, yt_list = [], []
+        vc_list, vt_list = [], []
+        year_idxs_list = []
+        
+        grid_mask_t = torch.as_tensor(self.grid_mask, dtype=torch.bool)
+        
+        # Get list of years that have stations
+        valid_years = [yr for yr, sids in self.year_to_stations.items() if len(sids) >= 1]
+        if len(valid_years) == 0:
+            raise RuntimeError("No years have enough stations (>=1)")
+        
         for _ in range(bs):
-            year_idx = torch.randint(0, self.n_years, (1,)).item()
-            month_idx = torch.randint(0, 12, (1,)).item()
-
-            # ================================
-            # Gridded context: TEM (2D grid)
-            # ================================
-            # x_grid: (N_lat, N_lon, n_vars) for this year/month
-            xc_grid_i = self.tem_x_normed[year_idx, :, :, month_idx, :] # (N_lat, N_lon, 3)
-            yc_grid_i = self.tem_y_normed[year_idx, :, :, month_idx].unsqueeze(-1) # (N_lat, N_lon, 1)
-
-            # ================================
-            # Non-gridded: Chamber (stations)
-            # ================================
-            flux_x = self.chamber_x_normed[:, month_idx, :] # (N_chamber, V)
-            flux_y = self.chamber_y_normed[:, month_idx].unsqueeze(-1) # (N_chamber, 1)
-            valid_flags = self.chamber_valid[:, month_idx] # (N_chamber,) bool
-
-            n_stations = flux_x.shape[0]
-
-            # Station-style split
-            nc = max(1, int(pc * n_stations))
-            perm = torch.randperm(n_stations)
-
+            # Sample a year that has at least 5 stations
+            actual_year = valid_years[torch.randint(0, len(valid_years), (1,)).item()]
+            year_idx = actual_year - self.year_start
+            
+            # ============================================
+            # Gridded context: TEM full 12 months for this year
+            # ============================================
+            # tem_x_normed shape: (n_years, N_lat, N_lon, 12, n_vars)
+            # We want: (12, N_lat, N_lon, n_vars)
+            xc_grid_i = self.tem_x_normed[year_idx].permute(2, 0, 1, 3)  # (12, N_lat, N_lon, n_vars)
+            yc_grid_i = self.tem_y_normed[year_idx].permute(2, 0, 1).unsqueeze(-1)  # (12, N_lat, N_lon, 1)
+            
+            # ============================================
+            # Off-grid: stations matching this year
+            # ============================================
+            matching_sids = self.year_to_stations[actual_year]
+            n_match = len(matching_sids)
+            
+            # (n_match, 12, n_vars), (n_match, 12), (n_match, 12)
+            chamber_x_subset = self.chamber_x_normed[matching_sids]
+            chamber_y_subset = self.chamber_y_normed[matching_sids]
+            chamber_valid_subset = self.chamber_valid[matching_sids]
+            
+            # Flatten to (station, month) pairs: (n_match * 12, ...)
+            all_x = chamber_x_subset.reshape(n_match * 12, -1)
+            all_y = chamber_y_subset.reshape(n_match * 12).unsqueeze(-1)
+            all_valid = chamber_valid_subset.reshape(n_match * 12)
+            
+            n_total = n_match * 12
+            nc = max(1, int(pc * n_total))
+            perm = torch.randperm(n_total)
             c_idx = perm[:nc]
-            xc_i = flux_x[c_idx]
-            yc_i = flux_y[c_idx]
-            vc_i = valid_flags[c_idx] # (nc,) bool, True=valid station, False=padded
-
+            
             if self.pt >= 1.0:
                 t_idx = perm[nc:]
             else:
-                nt = max(1, int(self.pt * n_stations))
+                nt = max(1, int(self.pt * n_total))
                 t_idx = perm[nc:nc + nt]
-
-            xt_i = flux_x[t_idx]
-            yt_i = flux_y[t_idx]
-            vt_i = valid_flags[t_idx]
-
+            
+            xc_list.append(all_x[c_idx])
+            yc_list.append(all_y[c_idx])
+            vc_list.append(all_valid[c_idx])
+            xt_list.append(all_x[t_idx])
+            yt_list.append(all_y[t_idx])
+            vt_list.append(all_valid[t_idx])
+            
             xc_grid_list.append(xc_grid_i)
             yc_grid_list.append(yc_grid_i)
-            xc_list.append(xc_i)
-            yc_list.append(yc_i)
-            xt_list.append(xt_i)
-            yt_list.append(yt_i)
-            vc_list.append(vc_i)
-            vt_list.append(vt_i)
-
-        # ----------------------------------------------------------
-        # Stack grids (fixed size, no padding needed)
-        # ----------------------------------------------------------
-        xc_grid = torch.stack(xc_grid_list, dim=0)  # (B, N_lat, N_lon, 3)
-        yc_grid = torch.stack(yc_grid_list, dim=0)  # (B, N_lat, N_lon, 1)
-        grid_mask = grid_mask_t.unsqueeze(0).expand(bs, -1, -1)  # (B, N_lat, N_lon)
-
-        # ----------------------------------------------------------
-        # Pad variable-length off-grid sequences
-        # ----------------------------------------------------------
+            year_idxs_list.append(year_idx)
+        
+        # Stack
+        xc_grid = torch.stack(xc_grid_list, dim=0)   # (B, 12, N_lat, N_lon, n_vars)
+        yc_grid = torch.stack(yc_grid_list, dim=0)   # (B, 12, N_lat, N_lon, 1)
+        grid_mask = grid_mask_t.unsqueeze(0).expand(bs, -1, -1)
+        year_idxs = torch.tensor(year_idxs_list, dtype=torch.long)
+        
         xc, yc = self._pad_and_stack(xc_list, yc_list)
         xt, yt = self._pad_and_stack(xt_list, yt_list)
-
-        x = torch.cat([xc, xt], dim=1)
-        y = torch.cat([yc, yt], dim=1)
-        
         vc = self._pad_mask_and_stack(vc_list, xc.shape[1])
         vt = self._pad_mask_and_stack(vt_list, xt.shape[1])
-
-        return OOTGBatch(
-            x=x,
-            y=y,
-            xc=xc,
-            yc=yc,
-            xt=xt,
-            yt=yt,
+        
+        return OOTGBatch3D(
             xc_grid=xc_grid,
             yc_grid=yc_grid,
+            xc=xc, yc=yc,
+            xt=xt, yt=yt,
+            vc=vc, vt=vt,
             grid_mask=grid_mask,
-            vc=vc,
-            vt=vt,
+            year_idxs=year_idxs,
         )
 
     # ----------------------------------------------------------
@@ -482,7 +519,7 @@ class MethaneTNPDataGenerator(IterableDataset):
 # ============================================================
 if __name__ == "__main__":
     gen = MethaneTNPDataGenerator(
-        samples_per_epoch=32,
+        samples_per_epoch=8,
         batch_size=4,
         min_pc=0.0001,
         max_pc=0.30,
@@ -492,6 +529,21 @@ if __name__ == "__main__":
         tem_input_vars=slice(0, 3),
         year_range=(1979, 2019),
     )
+    
+    
+    for i, batch in enumerate(gen):
+        print(f"Batch {i}:")
+        print(f"  xc_grid: {batch.xc_grid.shape}")  # 应该是 (2, 12, 278, 718, n_vars)
+        print(f"  yc_grid: {batch.yc_grid.shape}")  # (2, 12, 278, 718, 1)
+        print(f"  xc: {batch.xc.shape}")            # (2, max_Nc, n_vars)
+        print(f"  yc: {batch.yc.shape}")
+        print(f"  xt: {batch.xt.shape}")
+        print(f"  yt: {batch.yt.shape}")
+        print(f"  vc valid: {batch.vc.sum().item()}")
+        print(f"  vt valid: {batch.vt.sum().item()}")
+        print(f"  year_idxs: {batch.year_idxs}")
+        if i >= 1:
+            break
 
     import numpy as np
     import matplotlib.pyplot as plt
