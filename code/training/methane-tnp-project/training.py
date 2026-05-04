@@ -53,7 +53,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     # =============================================
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=2,
+            samples_per_epoch=1024, batch_size=2,
             year_range=(1979, 2014),   # training: 1979-2013
             tem_input_vars=slice(0, d_x)
         )

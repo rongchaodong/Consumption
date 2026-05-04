@@ -428,6 +428,13 @@ class MethaneTNPDataGenerator(IterableDataset):
             # ============================================
             matching_sids = self.year_to_stations[actual_year]
             n_match = len(matching_sids)
+
+            # MAX_POINTS_PER_BATCH = 1000 
+            # if n_match * 12 > MAX_POINTS_PER_BATCH:
+            #     n_keep = MAX_POINTS_PER_BATCH // 12
+            #     perm_stations = torch.randperm(n_match)[:n_keep]
+            #     matching_sids = matching_sids[perm_stations.numpy()]
+            #     n_match = n_keep
             
             # (n_match, 12, n_vars), (n_match, 12), (n_match, 12)
             chamber_x_subset = self.chamber_x_normed[matching_sids]

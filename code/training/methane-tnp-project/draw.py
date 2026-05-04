@@ -14,6 +14,164 @@ def time_feature_to_year_month(time_val):
     month = (month_total - 1) % 12  # 0-based month index
     return year, month
 
+def predict_all_stations_3d(model, gen, device, year_filter=None,
+                             target_station_ids=None, context_station_ids=None,
+                             no_context=False):
+    """
+    3D version: for each station, build full 12-month grid + context,
+    predict all 12 months in one forward pass.
+    """
+    n_stations = gen.n_chamber
+    model.eval()
+
+    results = []
+    all_pred = []
+    all_true = []
+    skipped = 0
+
+    if target_station_ids is not None:
+        eval_sids = target_station_ids
+    else:
+        eval_sids = list(range(n_stations))
+
+    for sid in eval_sids:
+        # --- Infer year ---
+        time_vals = gen.chamber_x[sid, :, 0]
+        first_valid = np.where(~np.isnan(time_vals))[0]
+        if len(first_valid) == 0:
+            skipped += 1
+            continue
+
+        sample_time = time_vals[first_valid[0]]
+        year, _ = time_feature_to_year_month(sample_time)
+
+        if year_filter is not None:
+            if year < year_filter[0] or year > year_filter[1]:
+                skipped += 1
+                continue
+
+        if year < gen.year_start or year >= gen.year_end:
+            skipped += 1
+            continue
+
+        eval_year_idx = year - gen.year_start
+
+        lat = gen.chamber_x[sid, 0, 1]
+        lon = gen.chamber_x[sid, 0, 2]
+        if np.isnan(lat) or np.isnan(lon):
+            for m in range(12):
+                if not np.isnan(gen.chamber_x[sid, m, 1]):
+                    lat = gen.chamber_x[sid, m, 1]
+                    lon = gen.chamber_x[sid, m, 2]
+                    break
+
+        # ============================================
+        # Build 3D grid: full 12 months for this year
+        # ============================================
+        # tem_x_normed: (n_years, N_lat, N_lon, 12, n_vars)
+        # We need: (1, 12, N_lat, N_lon, n_vars)
+        xc_grid = gen.tem_x_normed[eval_year_idx].permute(2, 0, 1, 3).unsqueeze(0).to(device)
+        yc_grid = gen.tem_y_normed[eval_year_idx].permute(2, 0, 1).unsqueeze(-1).unsqueeze(0).to(device)
+
+        # ============================================
+        # Build context: other stations' all 12 months as (station,month) pairs
+        # ============================================
+        # Get all chamber data for all months (normalized, nan handled)
+        chamber_x_all = gen.chamber_x_normed  # (N, 12, n_vars)
+        chamber_y_all = gen.chamber_y_normed  # (N, 12)
+        chamber_valid_all = gen.chamber_valid  # (N, 12)
+
+        if no_context:
+            n_features = chamber_x_all.shape[-1]
+            xc_off = torch.zeros(1, 0, n_features).to(device)
+            yc_off = torch.zeros(1, 0, 1).to(device)
+        else:
+            # Select context stations
+            ctx_mask = torch.ones(n_stations, dtype=torch.bool)
+            ctx_mask[sid] = False
+            if context_station_ids is not None:
+                explicit_mask = torch.zeros(n_stations, dtype=torch.bool)
+                explicit_mask[context_station_ids] = True
+                explicit_mask[sid] = False
+                ctx_mask = ctx_mask & explicit_mask
+
+            ctx_sids = torch.where(ctx_mask)[0]
+
+            # Flatten context stations × 12 months
+            ctx_x = chamber_x_all[ctx_sids].reshape(-1, chamber_x_all.shape[-1])  # (Nc*12, n_vars)
+            ctx_y = chamber_y_all[ctx_sids].reshape(-1).unsqueeze(-1)  # (Nc*12, 1)
+            ctx_valid = chamber_valid_all[ctx_sids].reshape(-1)  # (Nc*12,)
+
+            # Only keep valid (station, month) pairs
+            ctx_x = ctx_x[ctx_valid]
+            ctx_y = ctx_y[ctx_valid]
+
+            xc_off = ctx_x.unsqueeze(0).to(device)  # (1, valid_Nc, n_vars)
+            yc_off = ctx_y.unsqueeze(0).to(device)   # (1, valid_Nc, 1)
+
+        # ============================================
+        # Build target: this station's 12 months
+        # ============================================
+        target_x = chamber_x_all[sid]  # (12, n_vars)
+        target_y = chamber_y_all[sid]  # (12,)
+        target_valid = chamber_valid_all[sid]  # (12,)
+
+        xt = target_x.unsqueeze(0).to(device)  # (1, 12, n_vars)
+
+        # ============================================
+        # Forward: one pass for all 12 months
+        # ============================================
+        with torch.no_grad():
+            dist, _, _ = model(xc_grid, yc_grid, xc_off, yc_off, xt)
+
+        # dist.loc: (1, 12, 1)
+        preds_norm = dist.loc[0, :, 0].cpu().numpy()  # (12,)
+        stds_norm = dist.scale[0, :, 0].cpu().numpy()  # (12,)
+        trues_norm = target_y.numpy()  # (12,)
+        valid_12 = target_valid.numpy()  # (12,)
+
+        # Denormalize
+        preds_12 = preds_norm * gen.chamber_y_std + gen.chamber_y_mean
+        trues_12 = trues_norm * gen.chamber_y_std + gen.chamber_y_mean
+        stds_12 = stds_norm * gen.chamber_y_std
+
+        # ============================================
+        # Per-station metrics (only valid months)
+        # ============================================
+        if valid_12.sum() >= 2:
+            p_valid = preds_12[valid_12]
+            t_valid = trues_12[valid_12]
+            ss_res = np.sum((t_valid - p_valid) ** 2)
+            ss_tot = np.sum((t_valid - np.mean(t_valid)) ** 2)
+            r2 = 1 - ss_res / ss_tot if ss_tot > 0 else float('nan')
+            rmse = np.sqrt(np.mean((t_valid - p_valid) ** 2))
+            nrmse = rmse / (np.mean(t_valid) + 1e-8)
+        else:
+            r2 = float('nan')
+            nrmse = float('nan')
+
+        # Collect valid predictions for overall metrics
+        for m in range(12):
+            if valid_12[m]:
+                all_pred.append(preds_12[m])
+                all_true.append(trues_12[m])
+
+        results.append({
+            'sid': sid, 'year': year, 'lat': lat, 'lon': lon,
+            'preds': preds_12, 'trues': trues_12, 'stds': stds_12,
+            'valid': valid_12, 'r2': r2, 'nrmse': nrmse,
+        })
+
+        if (sid + 1) % 100 == 0 or sid == eval_sids[0]:
+            print(f"  Station {sid + 1}/{n_stations} | year={year} | "
+                  f"R2: {r2:.4f} | NRMSE: {nrmse:.4f}")
+
+    all_pred = np.array(all_pred)
+    all_true = np.array(all_true)
+    print(f"\nDone. Evaluated {len(results)} stations, skipped {skipped}")
+    return results, all_pred, all_true
+
+
 def temporal_predict_all_stations(model, gen, device, year_filter=None,
                          target_station_ids=None, context_station_ids=None,
                          two_stage=True):
@@ -463,43 +621,43 @@ def plot_overall_scatter(all_pred, all_true, r2, rmse, save_path):
 def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
     """Temporal extrapolation: train 1979-2013, test 2014-2018"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./figures/temporal_extrapolation_with_vars"
+    save_dir = "./figures/temporal_3d_novar"
     os.makedirs(save_dir, exist_ok=True)
 
     # Load full data (needs TEM for 2014-2018)
     gen = MethaneTNPDataGenerator(
-        samples_per_epoch=256, batch_size=4,
+        samples_per_epoch=256, batch_size=2,
         chamber_dir="../../../data_processed/chamber/all/",
         tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 22),
+        tem_input_vars=slice(0, 3),
         year_range=(1979, 2019),  # Load full TEM for evaluation
     )
 
-    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
+    model = PseudoTokenTNP(d_x=3, d_y=1, d_model=128, coarse_grid_shape=(12, 32, 64), window_size=(4, 8, 8)).to(device)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
 
     print("=== Temporal Extrapolation: Test on 2014-2018 ===")
-    results, all_pred, all_true = predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018), no_context=False
+    results, all_pred, all_true = predict_all_stations_3d(
+        model, gen, device, year_filter=(2014, 2018), no_context=True
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
 
-    print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
-    results, all_pred, all_true = temporal_predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018), two_stage=True
-    )
+    # print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
+    # results, all_pred, all_true = temporal_predict_all_stations(
+    #     model, gen, device, year_filter=(2014, 2018), two_stage=True
+    # )
 
-    r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
-    print(f"\nOverall R²: {r2:.4f}")
-    print(f"Overall RMSE: {rmse:.4f}")
+    # r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
+    # print(f"\nOverall R²: {r2:.4f}")
+    # print(f"Overall RMSE: {rmse:.4f}")
 
-    # Plot each station
-    for res in results:
-        if not np.isnan(res['r2']):
-            plot_station(res, save_dir)
+    # # Plot each station
+    # for res in results:
+    #     if not np.isnan(res['r2']):
+    #         plot_station(res, save_dir)
 
     # # Plot overall scatter
     # plot_overall_scatter(all_pred, all_true, r2, rmse,
@@ -660,7 +818,7 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    eval_temporal("./checkpoints/best_TNP_model_temporal_with_vars_autodriver.pt")
+    eval_temporal("./checkpoints/best_TNP_TS_temporal_no_vars_autodriver.pt")
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
     # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_with_vars.pt")
     # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region_no_vars.pt", test_region='europe')

@@ -493,6 +493,11 @@ def construct_nearest_neighbour_matrix(
     # Max patch size.
     max_patch = cumcount_idx.amax() + (2 if concatenate_x_grid else 1)
 
+    MAX_PATCH_LIMIT = 120
+    if max_patch > MAX_PATCH_LIMIT:
+        max_patch = MAX_PATCH_LIMIT
+        cumcount_idx = cumcount_idx.clamp(max=MAX_PATCH_LIMIT - 1)
+        
     # Create tensor with for each grid-token all nearest off-grid + itself in third axis.
     joint_grid = torch.full(
         (num_batches * num_grid_points, max_patch, x.shape[-1]),
