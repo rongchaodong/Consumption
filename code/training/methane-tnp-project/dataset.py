@@ -4,6 +4,7 @@ import torch
 from torch.utils.data import IterableDataset
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
+from draw import time_feature_to_year_month
 
 
 # ============================================================
@@ -162,6 +163,15 @@ class MethaneTNPDataGenerator(IterableDataset):
 
         self.n_chamber = self.chamber_x.shape[0]
         print(f"Final chamber stations: {self.n_chamber}")
+
+        # temporal filtering of chamber 
+        chamber_years = self.chamber_x[:, 0, 0]  # (N,) in years
+        chamber_years = time_feature_to_year_month(chamber_years)[:, 0]  # extract year
+        temporal_mask = (chamber_years >= self.year_start) & (chamber_years < self.year_end)
+        self.chamber_x = self.chamber_x[temporal_mask]
+        self.chamber_y = self.chamber_y[temporal_mask]
+        self.n_chamber = self.chamber_x.shape[0]
+        print(f"Chamber stations after temporal filtering: {self.n_chamber}") 
 
         # -------------------------------------------------------
         # 2. Load TEM data and reconstruct 2D regular grid
