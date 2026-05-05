@@ -614,8 +614,26 @@ def time_feature_to_year_month(time_val):
     month = (month_total - 1) % 12  # 0-based month index
     return year, month
 
+def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
+    """
+    Returns a list of (train_ids, test_ids) tuples for k-fold spatial CV.
+    Each station appears in the test set exactly once.
+    """
+    rng = np.random.RandomState(spatial_seed)
+    perm = rng.permutation(n_chamber)
+    
+    folds = np.array_split(perm, n_splits)  # split into k roughly equal chunks
+    
+    splits = []
+    for k in range(n_splits):
+        test_ids  = np.sort(folds[k])
+        train_ids = np.sort(np.concatenate([folds[i] for i in range(n_splits) if i != k]))
+        splits.append((train_ids, test_ids))
+    
+    return splits
+
 class ChamberAllDataset(Dataset):
-    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42):
+    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0):
         self.config = config
         self.mode = mode
         self.grid_size = grid_size
@@ -681,24 +699,18 @@ class ChamberAllDataset(Dataset):
                 sample_sites.append(f"{lat:.4f}_{lon:.4f}")
             
             unique_sites = list(set(sample_sites))
-            rng = np.random.RandomState(random_seed)
-            rng.shuffle(unique_sites)
-            split_idx = int(len(unique_sites) * 0.8)
-            train_sites = set(unique_sites[:split_idx])
-            test_sites = set(unique_sites[split_idx:])
-            
-            train_mask = np.array([s in train_sites for s in sample_sites])
-            test_mask = ~train_mask
+            splits = spatial_kfold_split(len(unique_sites), n_splits=5, spatial_seed=random_seed)
+            (train_ids, test_ids) = splits[fold]
             
             if mode == 'train':
-                self.x_data = torch.tensor(x_all[train_mask], dtype=torch.float32)
-                self.y_data = torch.tensor(y_all[train_mask], dtype=torch.float32)
+                self.x_data = torch.tensor(x_all[train_ids], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[train_ids], dtype=torch.float32)
             elif mode == 'test':
-                self.x_data = torch.tensor(x_all[test_mask], dtype=torch.float32)
-                self.y_data = torch.tensor(y_all[test_mask], dtype=torch.float32)
+                self.x_data = torch.tensor(x_all[test_ids], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[test_ids], dtype=torch.float32)
             
-            print(f"Spatial split (seed={random_seed}): "
-                  f"{len(unique_sites)} sites -> {len(train_sites)} train, {len(test_sites)} test")
+            print(f"Spatial split (seed={random_seed}): fold {fold}/5, "
+                  f"{len(unique_sites)} sites -> {len(train_ids)} train, {len(test_ids)} test")
         
         self.y_mean = np.nanmean(self.y_data, axis=0)
         self.y_std = np.nanstd(self.y_data, axis=0)

@@ -221,15 +221,25 @@ def main():
                 best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
                 print(f"temporal Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
             elif args.task == "spatial":
-                for seed in [args.random_seed]: #[42, 123, 456]
-                    train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', random_seed=seed)
-                    test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', random_seed=seed)
+                all_fold_metrics = []
+                for fold in range(5): 
+                    seed = 42
+                    train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', random_seed=seed, fold=fold)
+                    test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', random_seed=seed, fold=fold)
                     train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
                     test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
                     test_dataset.mean_vals = train_dataset.mean_vals
                     test_dataset.std_vals = train_dataset.std_vals
+                    global model, optimizer
+                    model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
+                    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
                     best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
-                    logger.info(f"Random seed {seed} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
-                    print(f"Random seed {seed} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+                    all_fold_metrics.append((best_rmse, best_r2))
+                    logger.info(f"Random seed {seed}, fold {fold} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+                    print(f"Random seed {seed}, fold {fold} | Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+                avg_rmse = np.mean([m[0] for m in all_fold_metrics])
+                avg_r2 = np.mean([m[1] for m in all_fold_metrics])
+                logger.info(f"Average across 5 folds | Best RMSE: {avg_rmse:.4f}, Best R2: {avg_r2:.4f}")
+                print(f"Average across 5 folds | Best RMSE: {avg_rmse:.4f}, Best R2: {avg_r2:.4f}")
 if __name__ == "__main__":
     main()
