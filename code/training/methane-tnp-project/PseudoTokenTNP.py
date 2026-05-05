@@ -638,8 +638,9 @@ class PseudoTokenGridEncoder(nn.Module):
         return x_grid, z_grid
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False, use_driver_consistency=False):
         super().__init__()
+        self.use_driver_consistency = use_driver_consistency
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
@@ -720,11 +721,14 @@ class PseudoTokenTNP(nn.Module):
         zt = self.decoder(xc_grid, zc_grid, xt, zt)
         distribution = self.likehood(self.output_head(zt))
 
-        driver_distribution = self.likehood(self.driver_head(zt))
-        predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
-        methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
-        
-        return distribution, driver_distribution, methane_from_drivers
+        if self.use_driver_consistency:
+            driver_distribution = self.likehood(self.driver_head(zt))
+            predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
+            methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
+            
+            return distribution, driver_distribution, methane_from_drivers
+    
+        return distribution, None, None
     
 class Likelihood(nn.Module):
     def forward(self, x: torch.Tensor) -> td.Distribution:

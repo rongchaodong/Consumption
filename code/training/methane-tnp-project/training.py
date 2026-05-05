@@ -57,11 +57,6 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             year_range=(1979, 2014),   # training: 1979-2013
             tem_input_vars=slice(0, d_x)
         )
-        testing_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
-            year_range=(2014, 2019),   # testing: 2014-2018
-            tem_input_vars=slice(0, d_x)
-        )
     elif scenario == 'spatial_random':
         # =============================================
         # Spatial Random Split
@@ -73,13 +68,6 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             spatial_train_ratio=0.8,
             tem_input_vars=slice(0, d_x),
         )
-        testing_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
-            spatial_split='random_test',
-            spatial_seed=42,
-            tem_input_vars=slice(0, d_x),
-            spatial_train_ratio=0.8,
-        )
     elif scenario == 'spatial_region':
         # =============================================
         # Spatial Regional Split 
@@ -90,15 +78,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             test_region='europe',
             tem_input_vars=slice(0, d_x),
         )
-        testing_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
-            spatial_split='region_test',
-            test_region='europe',
-            tem_input_vars=slice(0, d_x),
-        )
 
     train_gen = training_generator
-    test_gen = testing_generator
 
     # =============================================
     # Model
@@ -107,6 +88,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         d_x=d_x,
         d_y=d_y,
         d_model=d_model,
+        use_driver_consistency=False,  # Set to True to enable driver consistency loss
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -158,22 +140,27 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
                 n_valid = valid_mask_expanded.sum().clamp(min=1)
                 main_nll = -(log_probs * valid_mask_expanded).sum() / n_valid
 
-                # ---Add driver loss ---
-                xt_drivers = xt[..., 3:] # (B, max_Nt, d_x-3=19)
-                driver_log_probs = driver_dist.log_prob(xt_drivers)  # (B, max_Nt, d_drivers)
-                driver_valid_exp = valid_mask.unsqueeze(-1).expand_as(driver_log_probs)
-                n_valid_d = driver_valid_exp.sum().clamp(min=1)
-                driver_nll = -(driver_log_probs * driver_valid_exp).sum() / n_valid_d
+                if driver_dist is not None:
+                    # ---Add driver loss ---
+                    xt_drivers = xt[..., 3:] # (B, max_Nt, d_x-3=19)
+                    driver_log_probs = driver_dist.log_prob(xt_drivers)  # (B, max_Nt, d_drivers)
+                    driver_valid_exp = valid_mask.unsqueeze(-1).expand_as(driver_log_probs)
+                    n_valid_d = driver_valid_exp.sum().clamp(min=1)
+                    driver_nll = -(driver_log_probs * driver_valid_exp).sum() / n_valid_d
 
-                # ---add methane-from-driver loss ---
-                methane_log_probs = methane_from_drivers.log_prob(yt)  # (B, max_Nt, d_y)
-                methane_valid_exp = valid_mask.unsqueeze(-1).expand_as(methane_log_probs)
-                n_valid_m = methane_valid_exp.sum().clamp(min=1)
-                methane_nll = -(methane_log_probs * methane_valid_exp).sum() / n_valid_m
+                    # ---add methane-from-driver loss ---
+                    methane_log_probs = methane_from_drivers.log_prob(yt)  # (B, max_Nt, d_y)
+                    methane_valid_exp = valid_mask.unsqueeze(-1).expand_as(methane_log_probs)
+                    n_valid_m = methane_valid_exp.sum().clamp(min=1)
+                    methane_nll = -(methane_log_probs * methane_valid_exp).sum() / n_valid_m
 
-                weight_driver_loss = 0.01
-                weight_methane_loss = 0.05
-                nll = main_nll + weight_driver_loss * driver_nll + weight_methane_loss * methane_nll
+                    weight_driver_loss = 0.01
+                    weight_methane_loss = 0.05
+                    nll = main_nll + weight_driver_loss * driver_nll + weight_methane_loss * methane_nll
+                else:
+                    driver_nll = torch.tensor(0.0)
+                    methane_nll = torch.tensor(0.0)
+                    nll = main_nll
 
             # --- Backward ---
             optimizer.zero_grad()
