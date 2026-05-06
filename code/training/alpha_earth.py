@@ -88,6 +88,8 @@ class LSTM_AlphaEarth_v2(nn.Module):
             q = q.unsqueeze(1) # [B, 1, emb_dim]
             emb, attn_weight = self.spatial_attn(q, pixel_embs, pixel_embs)
             emb = self.norm(emb.squeeze(1))  # [B, 64]
+            emb_mean = pixel_embs.mean(dim=1)
+            emb = 0.5 * emb + 0.5 * emb_mean  # simple fusion of attention and mean pooling
         else:
             emb = pixel_embs.mean(dim=1)  # [B, 64] baseline: mean pooling
         

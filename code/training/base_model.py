@@ -76,7 +76,7 @@ def obs_train(epoches : int, train_dataloader: DataLoader, test_dataloader: Data
         patience = 10
         min_delta = 1e-4
     else:
-        patience = 100
+        patience = 50
         min_delta = 1e-5
     wait = 0
     r2_max = -10.0
@@ -231,7 +231,10 @@ def main():
                     test_dataset.mean_vals = train_dataset.mean_vals
                     test_dataset.std_vals = train_dataset.std_vals
                     global model, optimizer
-                    model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
+                    if args.model == 'lstm_alphaearth':
+                        model = LSTM_AlphaEarth_v2(config, use_spatial_attn=True).to(config.device)
+                    else:
+                        model = LSTM(config).to(config.device)
                     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
                     best_rmse, best_r2 = obs_train(args.epoch, train_dataloader, test_dataloader)
                     all_fold_metrics.append((best_rmse, best_r2))
