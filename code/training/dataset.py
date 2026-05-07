@@ -698,18 +698,31 @@ class ChamberAllDataset(Dataset):
                 lon = x_all[i, 0, 2]
                 sample_sites.append(f"{lat:.4f}_{lon:.4f}")
             
-            unique_sites = list(set(sample_sites))
+            unique_sites = sorted(set(sample_sites))
+            site_to_idx = {s: i for i, s in enumerate(unique_sites)}
+            sample_site_ids = np.array([site_to_idx[s] for s in sample_sites])  # (N_samples,)
             splits = spatial_kfold_split(len(unique_sites), n_splits=5, spatial_seed=random_seed)
             (train_ids, test_ids) = splits[fold]
+
+            # sppedup by converting train/test site ids to sets for O(1) lookup
+            train_site_set = set(train_ids.tolist())
+            test_site_set = set(test_ids.tolist())
+            
+            train_mask = np.array([sample_site_ids[i] in train_site_set for i in range(len(x_all))])
+            test_mask = np.array([sample_site_ids[i] in test_site_set for i in range(len(x_all))])
             
             if mode == 'train':
-                self.x_data = torch.tensor(x_all[train_ids], dtype=torch.float32)
-                self.y_data = torch.tensor(y_all[train_ids], dtype=torch.float32)
+                self.x_data = torch.tensor(x_all[train_mask], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[train_mask], dtype=torch.float32)
             elif mode == 'test':
-                self.x_data = torch.tensor(x_all[test_ids], dtype=torch.float32)
-                self.y_data = torch.tensor(y_all[test_ids], dtype=torch.float32)
+                self.x_data = torch.tensor(x_all[test_mask], dtype=torch.float32)
+                self.y_data = torch.tensor(y_all[test_mask], dtype=torch.float32)
             
-            print(f"Spatial split (seed={random_seed}): fold {fold}/5, "
+            train_sites = set(np.array(unique_sites)[train_ids])
+            test_sites = set(np.array(unique_sites)[test_ids])
+            assert len(train_sites & test_sites) == 0, "DATA LEAKAGE: overlapping sites!"
+
+            print(f"Spatial split (seed={random_seed}): fold {fold+1}/5, "
                   f"{len(unique_sites)} sites -> {len(train_ids)} train, {len(test_ids)} test")
         
         self.y_mean = np.nanmean(self.y_data, axis=0)
