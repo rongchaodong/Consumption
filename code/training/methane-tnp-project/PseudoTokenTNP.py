@@ -147,10 +147,13 @@ class MHCAGridDecoder(nn.Module):
             # Rearrange tokens.
             zt = einops.rearrange(zt, "b n e -> (b n) 1 e")
             nearest_zc = einops.rearrange(nearest_zc, "b n k e -> (b n) k e")
-            mask = einops.rearrange(mask, "b n e -> (b n) 1 e")
+            if mask is not None:
+                mask = einops.rearrange(mask, "b n e -> (b n) 1 e")
 
             # Do the MHCA operation, reshape and return.
-            key_padding_mask = ~mask.squeeze(1)
+                key_padding_mask = ~mask.squeeze(1)
+            else:
+                key_padding_mask = None
             for layer in self.mhca_layer:
                 zt = layer(zt, nearest_zc, key_padding_mask=key_padding_mask)
 
@@ -674,7 +677,7 @@ class PseudoTokenTNP(nn.Module):
             spatial_dims = (4, 5, 6, 9, 21)
         else:
             spatial_dims = (1, 2)  # lat, lon
-        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=9, roll_dims=(-1,), driver_aware_search=driver_aware_search)
+        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, roll_dims=(-1,), driver_aware_search=driver_aware_search)
 
         self.likehood = HeteroscedasticNormalLikelihood()
 
