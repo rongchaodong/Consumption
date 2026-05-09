@@ -4,31 +4,13 @@ import torch
 from torch.utils.data import IterableDataset
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
+from utils import spatial_kfold_split
 
 def time_feature_to_year(time_val):
     """Convert time feature back to year and month."""
     month_total = np.asarray(time_val, dtype=int) # 1-based month count from 1950-01
     year = 1950 + (month_total - 1) // 12
     return year
-
-
-def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
-    """
-    Returns a list of (train_ids, test_ids) tuples for k-fold spatial CV.
-    Each station appears in the test set exactly once.
-    """
-    rng = np.random.RandomState(spatial_seed)
-    perm = rng.permutation(n_chamber)
-    
-    folds = np.array_split(perm, n_splits)  # split into k roughly equal chunks
-    
-    splits = []
-    for k in range(n_splits):
-        test_ids  = np.sort(folds[k])
-        train_ids = np.sort(np.concatenate([folds[i] for i in range(n_splits) if i != k]))
-        splits.append((train_ids, test_ids))
-    
-    return splits
 
 # ============================================================
 # Batch dataclass
@@ -389,12 +371,6 @@ class MethaneTNPDataGenerator(IterableDataset):
     # Iterator protocol
     # ----------------------------------------------------------
     def __iter__(self):
-        if self.deterministic and self.batches is None:
-            current_seed = torch.seed()
-            torch.manual_seed(self.deterministic_seed)
-            self.batches = [self.generate_batch() for _ in range(self.num_batches)]
-            torch.manual_seed(current_seed)
-
         self.batch_counter = 0
         return self
 
@@ -402,10 +378,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         if self.batch_counter >= self.num_batches:
             raise StopIteration
 
-        if self.deterministic and self.batches is not None:
-            batch = self.batches[self.batch_counter]
-        else:
-            batch = self.generate_batch()
+        batch = self.generate_batch()
 
         self.batch_counter += 1
         return batch

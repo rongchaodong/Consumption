@@ -2,6 +2,26 @@ import torch
 import os
 import numpy as np
 from sklearn.metrics import r2_score, mean_squared_error
+import matplotlib.pyplot as plt
+
+
+def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
+    """
+    Returns a list of (train_ids, test_ids) tuples for k-fold spatial CV.
+    Each station appears in the test set exactly once.
+    """
+    rng = np.random.RandomState(spatial_seed)
+    perm = rng.permutation(n_chamber)
+    
+    folds = np.array_split(perm, n_splits)  # split into k roughly equal chunks
+    
+    splits = []
+    for k in range(n_splits):
+        test_ids  = np.sort(folds[k])
+        train_ids = np.sort(np.concatenate([folds[i] for i in range(n_splits) if i != k]))
+        splits.append((train_ids, test_ids))
+    
+    return splits
 
 def time_feature_to_year_month(time_val):
     """Convert time feature back to year and month."""
@@ -19,9 +39,38 @@ def compute_overall_metrics(all_pred, all_true):
     r2 = r2_score(all_true[mask], all_pred[mask])
     return r2, rmse, nrmse
 
+def plot_station(result, save_dir):
+    """Plot 12-month prediction for a single station"""
+    fig, ax = plt.subplots(figsize=(10, 5))
+    months = np.arange(1, 13)
+    valid = result['valid']
+
+    ax.plot(months[valid], result['trues'][valid], 'bo-',
+            linewidth=2, markersize=8, label='Ground Truth', zorder=5)
+
+    ax.plot(months, result['preds'], 'g-', linewidth=2, label='TNP', zorder=3)
+    ax.plot(months[valid], result['preds'][valid], 'go', markersize=6, zorder=4)
+
+    ax.fill_between(months,
+                    result['preds'] - 1.96 * result['stds'],
+                    result['preds'] + 1.96 * result['stds'],
+                    alpha=0.2, color='green', label='95% CI')
+
+    ax.set_xlabel('Month of Year', fontsize=12)
+    ax.set_ylabel('Methane Consumption', fontsize=12)
+    ax.set_xticks(months)
+    ax.set_title(f"site: {result['lat']}, {result['lon']} ({result['year']}), "
+                 f"rmse: {result['rmse']:.4f}, R2: {result['r2']:.4f}", fontsize=13)
+    ax.legend(fontsize=11)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+
+    fname = f"chamber_{result['sid']}_{result['lat']}_{result['lon']}_{result['year']}.pdf"
+    plt.savefig(os.path.join(save_dir, fname.replace(" ", "_")), bbox_inches='tight')
+    plt.close()
+
 def predict_all_stations(model, gen, train_gen, device,
-                         target_station_ids=None, context_station_ids=None,
-                         no_context=False):
+                         target_station_ids=None):
     """
     Predict all 12 months for each station (or stations in a specified year range).
     
@@ -31,8 +80,6 @@ def predict_all_stations(model, gen, train_gen, device,
         train_gen: training data generator (get context from training data)
         device: cuda/cpu
         target_station_ids: only evaluate these stations as targets. None=all
-        context_station_ids: only use these stations as context. None=all except target
-        no_context: if True, do not use any off-grid context (only TEM grid)
     
     Returns:
         results: list of dict, one dict per station containing predictions, true values, metrics, etc.
@@ -64,12 +111,6 @@ def predict_all_stations(model, gen, train_gen, device,
         sample_time = time_vals[first_valid[0]]
         year, _ = time_feature_to_year_month(sample_time)
 
-        # # Year filter
-        # if year_filter is not None:
-        #     if year < year_filter[0] or year > year_filter[1]:
-        #         skipped += 1
-        #         continue
-
         # TEM year range check, TODO: add 19-25 TEM data
         if year < gen.year_start or year >= gen.year_end:
             # If gen does not have TEM for this year, need to use the full gen
@@ -79,12 +120,6 @@ def predict_all_stations(model, gen, train_gen, device,
 
         lat = gen.chamber_x[sid, 0, 1]
         lon = gen.chamber_x[sid, 0, 2]
-        # if np.isnan(lat) or np.isnan(lon):
-        #     for m in range(12):
-        #         if not np.isnan(gen.chamber_x[sid, m, 1]):
-        #             lat = gen.chamber_x[sid, m, 1]
-        #             lon = gen.chamber_x[sid, m, 2]
-        #             break
 
         preds_12 = []
         trues_12 = []
@@ -165,17 +200,18 @@ def predict_all_stations(model, gen, train_gen, device,
             nrmse = rmse / (np.mean(t_valid) + 1e-8)
         else:
             r2 = float('nan')
+            rmse = float('nan')
             nrmse = float('nan')
 
         results.append({
             'sid': sid, 'year': year, 'lat': lat, 'lon': lon,
             'preds': preds_12, 'trues': trues_12, 'stds': stds_12,
-            'valid': valid_12, 'r2': r2, 'nrmse': nrmse,
+            'valid': valid_12, 'r2': r2, 'rmse': rmse, 'nrmse': nrmse,
         })
 
         if (sid + 1) % 100 == 0 or sid == eval_sids[0]:
             print(f"  Station {sid + 1}/{n_stations} | year={year} | "
-                  f"R2: {r2:.4f} | NRMSE: {nrmse:.4f}")
+                  f"R2: {r2:.4f} | RMSE: {rmse:.4f}")
 
     all_pred = np.array(all_pred)
     all_true = np.array(all_true)
@@ -184,8 +220,9 @@ def predict_all_stations(model, gen, train_gen, device,
     return results, all_pred, all_true
 
 
-def eval_temporal(model, test_generator, train_generator, device, logger):
-    save_dir = "./figures/temporal_extrapolation_with_vars"
+def eval_temporal(model, test_generator, train_generator, device, logger=None, plot=False, save_dir=None):
+    if save_dir is None:
+        save_dir = "./figures/default_figures"
     os.makedirs(save_dir, exist_ok=True)
 
     print("=== Temporal Extrapolation: Test on 2014-2018 ===")
@@ -196,9 +233,13 @@ def eval_temporal(model, test_generator, train_generator, device, logger):
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
-    logger.info(f"Temporal Extrapolation | R²: {r2:.4f} | RMSE: {rmse:.4f} | NRMSE: {nrmse:.4f}")
+    if logger is not None:
+        logger.info(f"Temporal Extrapolation | R²: {r2:.4f} | RMSE: {rmse:.4f} | NRMSE: {nrmse:.4f}")
 
     # # Plot each station
-    # for res in results:
-    #     if not np.isnan(res['r2']):
-    #         plot_station(res, save_dir)
+    if plot:
+        for res in results:
+            if not np.isnan(res['r2']):
+                plot_station(res, save_dir)
+
+    return rmse, r2

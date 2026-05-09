@@ -7,6 +7,7 @@ import time
 from torch.utils.data import Dataset, DataLoader
 from sklearn.metrics import r2_score, mean_squared_error
 from baseline_models import LSTM, Transformer
+from utils import spatial_kfold_split
 
 
 # ============================================================
@@ -40,7 +41,7 @@ class BaselineDataset(Dataset):
         return self.X[idx], self.Y[idx], self.valid[idx]
 
 
-def prepare_tem_data(tem_dir, year_range, input_vars=slice(0, 3)):
+def prepare_tem_data(tem_dir, year_range = (1979, 2019), input_vars=slice(0, 3)):
     """Load TEM data and flatten to (N_points, 12, V) format"""
     all_x = []
     all_y = []
@@ -50,27 +51,36 @@ def prepare_tem_data(tem_dir, year_range, input_vars=slice(0, 3)):
         all_x.append(xi[:, :, input_vars])
         all_y.append(yi)
 
-    # (N_years * N_grid, 12, V)
+    # (N_years, N_grid, 12, V)
     X = np.concatenate(all_x, axis=0)
     Y = np.concatenate(all_y, axis=0)
-    return X, Y
+
+    # normalization stats
+    x_flat = X.reshape(-1, X.shape[-1])
+    y_flat = Y.reshape(-1)
+    x_mean = np.nanmean(x_flat, axis=0).astype(np.float32)
+    x_std = (np.nanstd(x_flat, axis=0) + 1e-8).astype(np.float32)
+    y_mean = np.nanmean(y_flat).astype(np.float32)
+    y_std = (np.nanstd(y_flat) + 1e-8).astype(np.float32)
+    return X, Y, x_mean, x_std, y_mean, y_std
 
 
-def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3)):
+def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3), scenario='temporal'):
     """Load Chamber data, optionally filtered by station_indices"""
     train_x = np.load(os.path.join(chamber_dir, "train_data_x.npy"))
     train_y = np.load(os.path.join(chamber_dir, "train_data_y.npy"))
     test_x = np.load(os.path.join(chamber_dir, "test_data_x.npy"))
     test_y = np.load(os.path.join(chamber_dir, "test_data_y.npy"))
 
-    X = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
-    Y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
+    if scenario == 'temporal':
+        return train_x[:, :, input_vars], train_y, test_x[:, :, input_vars], test_y
+    else: # for spatial
+        X = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
+        Y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
 
     if station_indices is not None:
         X = X[station_indices]
         Y = Y[station_indices]
-    
-    X = X[:, :, input_vars]  # Select input variables
 
     return X, Y
 
@@ -118,35 +128,13 @@ def get_station_splits(n_stations, scenario, spatial_seed=42, train_ratio=0.8,
         raise ValueError(f"Unknown scenario: {scenario}")
 
 
-def get_temporal_splits(chamber_x, train_year_range=(1979, 2014), test_year_range=(2014, 2019)):
-    """Split train/test station indices by year"""
-    n = chamber_x.shape[0]
-    train_ids = []
-    test_ids = []
-
-    for sid in range(n):
-        time_vals = chamber_x[sid, :, 0]
-        first_valid = np.where(~np.isnan(time_vals))[0]
-        if len(first_valid) == 0:
-            continue
-        month_total = int(round(time_vals[first_valid[0]]))
-        year = 1950 + (month_total - 1) // 12
-
-        if train_year_range[0] <= year < train_year_range[1]:
-            train_ids.append(sid)
-        elif test_year_range[0] <= year <= test_year_range[1]:
-            test_ids.append(sid)
-
-    return np.array(train_ids), np.array(test_ids)
-
-
 # ============================================================
 # Training function
 # ============================================================
 def train_baseline(logger, scenario='temporal', model_name='LSTM',
                    chamber_dir="../../../data_processed/chamber/all/",
                    tem_dir="../../../data_processed/TEM/full/",
-                   test_region='europe'):
+                   test_region='europe', fold=0):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     save_dir = "./checkpoints"
@@ -164,51 +152,74 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     batch_size = 256
 
     # =============================================
-    # 1. Load all chamber data (for split computation)
-    # =============================================
-    chamber_x_all, chamber_y_all = prepare_chamber_data(chamber_dir, input_vars=default_input_vars)
-    n_stations = chamber_x_all.shape[0]
-
-    # =============================================
-    # 2. Split stations
+    # 1. Load chamber data
     # =============================================
     if scenario == 'temporal':
-        train_ids, test_ids = get_temporal_splits(
-            chamber_x_all,
-            train_year_range=(1979, 2014),
-            test_year_range=(2014, 2019),
+        train_chamber_x, train_chamber_y, test_chamber_x, test_chamber_y = prepare_chamber_data(
+            chamber_dir, input_vars=default_input_vars, scenario=scenario
         )
-        tem_train_years = (1979, 2014)
-    elif scenario == 'spatial_random':
-        train_ids, test_ids = get_station_splits(
-            n_stations, scenario, spatial_seed=42, train_ratio=0.8
-        )
-        tem_train_years = (1979, 2019) 
-    elif scenario == 'spatial_region':
-        train_ids, test_ids = get_station_splits(
-            n_stations, scenario, chamber_x=chamber_x_all, test_region=test_region
-        )
-        tem_train_years = (1979, 2019)
     else:
-        raise ValueError(f"Unknown scenario: {scenario}")
+        chamber_x_all, chamber_y_all = prepare_chamber_data(chamber_dir, input_vars=default_input_vars, scenario='spatial')
+        n_stations = chamber_x_all.shape[0]
 
-    logger.info(f"Scenario: {scenario}")
-    logger.info(f"Train stations: {len(train_ids)}, Test stations: {len(test_ids)}")
+        if scenario == 'spatial_random':
+            sample_sites = []
+            for i in range(n_stations):
+                lat = chamber_x_all[i, 0, 1]
+                lon = chamber_x_all[i, 0, 2]
+                sample_sites.append(f"{lat:.4f}_{lon:.4f}")
+            
+            unique_sites = sorted(set(sample_sites))
+            site_to_idx = {s: i for i, s in enumerate(unique_sites)}
+            sample_site_ids = np.array([site_to_idx[s] for s in sample_sites])  # (N_samples,)
+
+            spatial_splits = spatial_kfold_split(len(unique_sites), n_splits=5)
+            (train_idx, test_idx) = spatial_splits[fold]
+            
+            # speedup by converting train/test site ids to sets for O(1) lookup
+            train_site_set = set(train_idx.tolist())
+            test_site_set = set(test_idx.tolist())
+            
+            train_mask = np.array([sample_site_ids[i] in train_site_set for i in range(len(chamber_x_all))])
+            test_mask = np.array([sample_site_ids[i] in test_site_set for i in range(len(chamber_x_all))])
+
+            train_sites = set(np.array(unique_sites)[train_idx])
+            test_sites = set(np.array(unique_sites)[test_idx])
+            assert len(train_sites & test_sites) == 0, "DATA LEAKAGE: overlapping sites!"
+
+            print(f"Spatial split (seed=42): fold {fold+1}/5, "
+                f"{len(unique_sites)} sites -> {len(train_idx)} train, {len(test_idx)} test")
+            
+            training_idx = train_mask
+            testing_idx = test_mask
+    
+        elif scenario == 'spatial_region':
+            train_ids, test_ids = get_station_splits(
+                n_stations, scenario, chamber_x=chamber_x_all, test_region=test_region
+            )
+        else:
+            raise ValueError(f"Unknown scenario: {scenario}")
+
+        train_chamber_x = chamber_x_all[training_idx][:, :, default_input_vars]
+        train_chamber_y = chamber_y_all[training_idx]
+        test_chamber_x = chamber_x_all[testing_idx][:, :, default_input_vars]
+        test_chamber_y = chamber_y_all[testing_idx]
 
     # =============================================
-    # 3. Compute normalization stats from TRAINING data only
+    # 3. Compute normalization stats 
     # =============================================
-    train_chamber_x = chamber_x_all[train_ids]
-    train_chamber_y = chamber_y_all[train_ids]
-
-    cx_flat = np.nan_to_num(train_chamber_x.reshape(-1, input_size), nan=0.0)
+    cx_flat = train_chamber_x.reshape(-1, train_chamber_x.shape[-1])
     cy_flat = train_chamber_y.reshape(-1)
+    chamber_x_mean = np.nanmean(cx_flat, axis=0).astype(np.float32)
+    chamber_x_std = (np.nanstd(cx_flat, axis=0) + 1e-8).astype(np.float32)
 
-    x_mean = np.nanmean(train_chamber_x.reshape(-1, input_size), axis=0).astype(np.float32)
-    x_std = (np.nanstd(train_chamber_x.reshape(-1, input_size), axis=0) + 1e-8).astype(np.float32)
-    y_mean = np.nanmean(cy_flat).astype(np.float32)
-    y_std = (np.nanstd(cy_flat) + 1e-8).astype(np.float32)
+    chamber_y_mean = np.nanmean(cy_flat).astype(np.float32)
+    chamber_y_std = (np.nanstd(cy_flat) + 1e-8).astype(np.float32)
 
+    tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std = prepare_tem_data(tem_dir, input_vars=default_input_vars)
+    tem_dataset = BaselineDataset(tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std)
+    tem_loader = DataLoader(tem_dataset, batch_size=batch_size, shuffle=True,
+                            num_workers=0, drop_last=True)
     # =============================================
     # 4. Create model
     # =============================================
@@ -225,14 +236,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
 
-    # =============================================
-    # 5. Phase 1: Pretrain on TEM
-    # =============================================
     logger.info("Phase 1: Pretraining on TEM data...")
-    tem_x, tem_y = prepare_tem_data(tem_dir, tem_train_years, input_vars=default_input_vars)
-    tem_dataset = BaselineDataset(tem_x, tem_y, x_mean, x_std, y_mean, y_std)
-    tem_loader = DataLoader(tem_dataset, batch_size=batch_size, shuffle=True,
-                            num_workers=0, drop_last=True)
 
     best_tem_loss = float('inf')
     for epoch in range(1, tem_epochs + 1):
@@ -266,7 +270,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # Load best TEM checkpoint
     model.load_state_dict(torch.load(
         os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt"),
-        map_location=device
+        map_location=device, weights_only=True
     ))
 
     # =============================================
@@ -274,13 +278,12 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # =============================================
     logger.info("Phase 2: Fine-tuning on Chamber training data...")
     train_dataset = BaselineDataset(
-        chamber_x_all[train_ids], chamber_y_all[train_ids],
-        x_mean, x_std, y_mean, y_std
+        train_chamber_x, train_chamber_y,
+        chamber_x_mean, chamber_x_std, chamber_y_mean, chamber_y_std
     )
     train_loader = DataLoader(train_dataset, batch_size=4,
                               shuffle=True, num_workers=0, drop_last=False)
 
-    # Lower learning rate for fine-tuning
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
 
     best_chamber_loss = float('inf')
@@ -317,13 +320,13 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     logger.info("Evaluating on test set...")
     model.load_state_dict(torch.load(
         os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}.pt"),
-        map_location=device
+        map_location=device, weights_only=True
     ))
     model.eval()
 
     test_dataset = BaselineDataset(
-        chamber_x_all[test_ids], chamber_y_all[test_ids],
-        x_mean, x_std, y_mean, y_std
+        test_chamber_x, test_chamber_y,
+        chamber_x_mean, chamber_x_std, chamber_y_mean, chamber_y_std
     )
     test_loader = DataLoader(test_dataset, batch_size=4,
                              shuffle=False, num_workers=0)
@@ -346,8 +349,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     all_valid = torch.cat(all_valid, dim=0).numpy()
 
     # Denormalize
-    all_preds_orig = all_preds * y_std + y_mean
-    all_trues_orig = all_trues * y_std + y_mean
+    all_preds_orig = all_preds * chamber_y_std + chamber_y_mean
+    all_trues_orig = all_trues * chamber_y_std + chamber_y_mean
 
     # Flatten and filter valid
     mask = all_valid.flatten().astype(bool)
@@ -359,7 +362,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     nrmse = rmse / np.mean(trues_flat)
     r2 = r2_score(trues_flat, preds_flat)
 
-    logger.info(f"\n{'='*50}")
+    logger.info(f"{'='*50}")
     logger.info(f"Test Results ({model_name} on {scenario})")
     logger.info(f"{'='*50}")
     logger.info(f"R²:    {r2:.4f}")
@@ -372,4 +375,4 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     print(f"RMSE:  {rmse:.4f}")
     print(f"NRMSE: {nrmse:.4f}")
 
-    return r2, rmse, nrmse
+    return rmse, r2

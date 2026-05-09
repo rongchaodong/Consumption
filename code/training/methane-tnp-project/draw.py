@@ -5,6 +5,7 @@ import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP  
 from sklearn.metrics import r2_score, mean_squared_error
+from utils import eval_temporal
 
 
 def time_feature_to_year_month(time_val):
@@ -456,57 +457,6 @@ def plot_overall_scatter(all_pred, all_true, r2, rmse, save_path):
     plt.close()
 
 
-# ============================================================
-# Main evaluation entry points
-# ============================================================
-
-def eval_temporal(checkpoint_path="./checkpoints/best_TNP_model_temporal.pt"):
-    """Temporal extrapolation: train 1979-2013, test 2014-2018"""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./figures/temporal_extrapolation_with_vars"
-    os.makedirs(save_dir, exist_ok=True)
-
-    # Load full data (needs TEM for 2014-2018)
-    gen = MethaneTNPDataGenerator(
-        samples_per_epoch=256, batch_size=4,
-        chamber_dir="../../../data_processed/chamber/all/",
-        tem_dir="../../../data_processed/TEM/full/",
-        tem_input_vars=slice(0, 22),
-        year_range=(1979, 2019),  # Load full TEM for evaluation
-    )
-
-    model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
-    model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
-
-    print("=== Temporal Extrapolation: Test on 2014-2018 ===")
-    results, all_pred, all_true = predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018), no_context=False
-    )
-
-    r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
-    print(f"\nOverall R²: {r2:.4f}")
-    print(f"Overall RMSE: {rmse:.4f}")
-
-    print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
-    results, all_pred, all_true = temporal_predict_all_stations(
-        model, gen, device, year_filter=(2014, 2018), two_stage=True
-    )
-
-    r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
-    print(f"\nOverall R²: {r2:.4f}")
-    print(f"Overall RMSE: {rmse:.4f}")
-
-    # Plot each station
-    for res in results:
-        if not np.isnan(res['r2']):
-            plot_station(res, save_dir)
-
-    # # Plot overall scatter
-    # plot_overall_scatter(all_pred, all_true, r2, rmse,
-    #                      os.path.join(save_dir, 'overall_scatter.png'))
-    # print(f"Figures saved to {save_dir}/")
-
-
 def eval_all_stations(checkpoint_path="./checkpoints/best_model.pt"):
     """Evaluate all stations (without train/test split)"""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -660,7 +610,30 @@ def eval_spatial_region(checkpoint_path="./checkpoints/best_model.pt",
     print(f"Figures saved to {save_dir}/")
 
 if __name__ == "__main__":
-    eval_temporal("./checkpoints/best_TNP_model_temporal_with_vars_autodriver.pt")
+    scenario = 'temporal'  # options: 'temporal', 'spatial_random', 'spatial_region'
+    if scenario == 'temporal':
+        training_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=1024, batch_size=4,
+            temporal_task='spatial',
+            spatial_split='random_train',
+            spatial_seed=42,
+            tem_input_vars=slice(0, 22),
+            spatial_fold=0, 
+        )
+        normalization_stats = training_generator.get_normalization_stats()
+        test_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            temporal_task='spatial',
+            spatial_split='random_test',
+            spatial_seed=42,
+            tem_input_vars=slice(0, 22),
+            spatial_fold=0, 
+            normalization_stats=normalization_stats,  # use training stats for test set
+        )
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = PseudoTokenTNP(d_x=22, d_y=1, d_model=128).to(device)
+        model.load_state_dict(torch.load("./checkpoints/TNP_model_spatial_random_with_vars.pt", map_location=device, weights_only=True))
+        eval_temporal(model, test_generator, training_generator, device=device)
     # eval_all_stations("./checkpoints/best_TNP_model_temporal.pt")
     # eval_spatial_random("./checkpoints/best_TNP_model_spatial_random_with_vars.pt")
     # eval_spatial_region("./checkpoints/best_TNP_model_spatial_region_no_vars.pt", test_region='europe')

@@ -31,7 +31,8 @@ class MHCALayer(nn.Module):
             embed_dim=d_model, num_heads=n_heads,
             dropout=dropout, batch_first=True,
         )
-        self.norm1 = nn.LayerNorm(d_model)
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_model * 4),
@@ -50,8 +51,8 @@ class MHCALayer(nn.Module):
         kv:    (B, N_kv, D)
         key_padding_mask: (B, N_kv) bool, True = ignore
         """
-        q_norm = self.norm1(query)
-        kv_norm = self.norm1(kv)  # share norm for simplicity
+        q_norm = self.norm_q(query)
+        kv_norm = self.norm_kv(kv) 
         attn_out, _ = self.mhca(
             q_norm, kv_norm, kv_norm,
             key_padding_mask=key_padding_mask,
@@ -148,12 +149,12 @@ class MHCAGridDecoder(nn.Module):
             zt = einops.rearrange(zt, "b n e -> (b n) 1 e")
             nearest_zc = einops.rearrange(nearest_zc, "b n k e -> (b n) k e")
             if mask is not None:
-                mask = einops.rearrange(mask, "b n e -> (b n) 1 e")
-
-            # Do the MHCA operation, reshape and return.
+                mask = einops.rearrange(mask, "b n e -> (b n) 1 e") 
                 key_padding_mask = ~mask.squeeze(1)
             else:
                 key_padding_mask = None
+
+            # Do the MHCA operation, reshape and return.
             for layer in self.mhca_layer:
                 zt = layer(zt, nearest_zc, key_padding_mask=key_padding_mask)
 

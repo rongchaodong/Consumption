@@ -5,7 +5,8 @@ import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP 
 import logging
-from utils import eval_temporal, eval_spatial_random, eval_spatial_region
+from utils import eval_temporal
+import numpy as np
 
 parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
@@ -13,7 +14,7 @@ parser.add_argument("--model", type=str, default="TNP", help="Model selection, T
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
 args = parser.parse_args()
 
-def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars'):
+def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0):
     # =============================================
     # Config
     # =============================================
@@ -76,9 +77,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='random_train',
             spatial_seed=42,
-            spatial_train_ratio=0.8,
             tem_input_vars=slice(0, d_x),
-            spatial_fold=1, 
+            spatial_fold=fold, 
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
@@ -86,9 +86,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='random_test',
             spatial_seed=42,
-            spatial_train_ratio=0.8,
             tem_input_vars=slice(0, d_x),
-            spatial_fold=1, 
+            spatial_fold=fold, 
             normalization_stats=normalization_stats,  # use training stats for test set
         )
     elif scenario == 'spatial_region':
@@ -235,7 +234,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"best_TNP_model_{scenario}_{with_env}_autodriver.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
     logger.info(f"Training complete. Best NLL: {best_loss:.4f}")
@@ -245,17 +244,11 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     # =============================================
     print("Evaluating on test set...")
     logger.info("Evaluating on test set...")
-    model.eval()
-    with torch.no_grad():
 
-        if scenario == 'temporal':
-            eval_temporal(model, test_gen, device, logger)
-        elif scenario == 'spatial_random':
-            eval_spatial_random(model, test_gen, device, logger)
-        elif scenario == 'spatial_region':
-            eval_spatial_region(model, test_gen, device, logger)
-        logger.info("Evaluation complete.")
-        print("Evaluation complete.")
+    rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger)
+    logger.info("Evaluation complete.")
+    print("Evaluation complete.")
+    return rmse, r2
 
 
 if __name__ == "__main__":
@@ -273,8 +266,34 @@ if __name__ == "__main__":
     model = args.model
     if model == 'TNP':
         logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
-        train(logger=logger, scenario=scenario, with_env=env_flag)
+        if scenario == 'temporal':
+            train(logger=logger, scenario=scenario, with_env=env_flag)
+        else:
+            rmses = []
+            r2s = []
+            for fold in range(5):
+                logger.info(f"Starting fold {fold+1} for spatial scenario")
+                rmse, r2 = train(logger=logger, scenario=scenario, with_env=env_flag, fold=fold)
+                rmses.append(rmse)
+                r2s.append(r2)
+            avg_rmse = np.mean(rmses)
+            avg_r2 = np.mean(r2s)
+            print(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
+            logger.info(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
     elif model in ('LSTM', 'Transformer'):
         from train_baseline import train_baseline
         logger.info(f"Training {model} on {scenario} scenario")
-        train_baseline(logger=logger, scenario=scenario, model_name=model)
+        if scenario == 'temporal':
+            train_baseline(logger=logger, scenario=scenario, model_name=model)
+        else:
+            rmses = []
+            r2s = []
+            for fold in range(5):
+                logger.info(f"Starting fold {fold+1} for spatial scenario")
+                rmse, r2 = train_baseline(logger=logger, scenario=scenario, model_name=model, fold=fold)
+                rmses.append(rmse)
+                r2s.append(r2)
+            avg_rmse = np.mean(rmses)
+            avg_r2 = np.mean(r2s)
+            print(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
+            logger.info(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
