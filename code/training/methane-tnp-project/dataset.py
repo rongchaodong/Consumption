@@ -11,6 +11,25 @@ def time_feature_to_year(time_val):
     year = 1950 + (month_total - 1) // 12
     return year
 
+
+def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
+    """
+    Returns a list of (train_ids, test_ids) tuples for k-fold spatial CV.
+    Each station appears in the test set exactly once.
+    """
+    rng = np.random.RandomState(spatial_seed)
+    perm = rng.permutation(n_chamber)
+    
+    folds = np.array_split(perm, n_splits)  # split into k roughly equal chunks
+    
+    splits = []
+    for k in range(n_splits):
+        test_ids  = np.sort(folds[k])
+        train_ids = np.sort(np.concatenate([folds[i] for i in range(n_splits) if i != k]))
+        splits.append((train_ids, test_ids))
+    
+    return splits
+
 # ============================================================
 # Batch dataclass
 # ============================================================
@@ -27,6 +46,17 @@ class OOTGBatch:
     grid_mask: torch.Tensor  # (B, N_lat, N_lon) — True = valid land point
     vc: torch.Tensor   # (B, max_Nc) context valid mask
     vt: torch.Tensor   # (B, max_Nt) target valid mask
+
+@dataclass
+class normalization_stats:
+    chamber_x_mean: torch.Tensor
+    chamber_x_std: torch.Tensor
+    chamber_y_mean: torch.Tensor
+    chamber_y_std: torch.Tensor
+    tem_x_mean: torch.Tensor
+    tem_x_std: torch.Tensor
+    tem_y_mean: torch.Tensor
+    tem_y_std: torch.Tensor
 
 
 # ============================================================
@@ -50,18 +80,18 @@ class MethaneTNPDataGenerator(IterableDataset):
         min_pc: float = 0.0001,
         max_pc: float = 0.30,
         pt: float = 1.0,
-        deterministic: bool = False,
-        deterministic_seed: int = 0,
         chamber_dir: str = "../../../data_processed/chamber/all/",
         tem_dir: str = "../../../data_processed/TEM/full/",
         tem_input_vars: slice = slice(0, 3),  # first 3 vars: time, lat, lon
+        temporal_task: str = 'temporal_train',  # 'temporal_train', 'temporal_test'
         # === Experiment split settings ===
         year_range: tuple = (1979, 2019),       # TEM year range [start, end)
         station_indices: np.ndarray = None,      # if provided, only use these station indices
         spatial_split: str = None,               # 'random_train', 'random_test', 'region_train', 'region_test'
         spatial_seed: int = 42,                  # seed for random spatial split
-        spatial_train_ratio: float = 0.8,        # ratio for random spatial split
+        spatial_fold: int = 0,                  # fold index for spatial k-fold split
         test_region: str = None,                 # region name for regional split: 'europe', 'asia', 'north_america', etc.
+        normalization_stats: Optional[normalization_stats] = None,  # if provided, use these stats instead of computing from data
     ):
         super().__init__()
 
@@ -75,11 +105,11 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.pc_dist = torch.distributions.Uniform(min_pc, max_pc)
         self.pt = pt
 
-        self.deterministic = deterministic
-        self.deterministic_seed = deterministic_seed
         self.batches = None
 
         self.tem_input_vars = tem_input_vars
+        self.temporal_task = temporal_task
+        self.normalization_stats = normalization_stats
 
         # -------------------------------------------------------
         # 1. Load Chamber data (merge train + test)
@@ -89,19 +119,27 @@ class MethaneTNPDataGenerator(IterableDataset):
         test_x = np.load(os.path.join(chamber_dir, "test_data_x.npy"))
         test_y = np.load(os.path.join(chamber_dir, "test_data_y.npy"))
 
-        self.chamber_x = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
-        self.chamber_y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
-        self.n_chamber = self.chamber_x.shape[0]
-        self.chamber_x = self.chamber_x[:, :, self.tem_input_vars]  # only keep time, lat, lon
+        if self.temporal_task == 'temporal_train':
+            self.chamber_x = train_x
+            self.chamber_y = train_y
+        elif self.temporal_task == 'temporal_test':
+            self.chamber_x = test_x
+            self.chamber_y = test_y
+        elif spatial_split is not None or station_indices is not None: # spatial extrapolation, spilt is applied later
+            self.chamber_x = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
+            self.chamber_y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
+        else:
+            raise ValueError(f"Invalid temporal_task: {self.temporal_task}. Must be 'temporal_train', 'temporal_test', or specify spatial_split/station_indices for spatial extrapolation.")
+        self.chamber_x = self.chamber_x[:, :, self.tem_input_vars]  # how many drivers are used, default is 3 (time, lat, lon)
 
-        print(f"Chamber data merged: {self.chamber_x.shape}, {self.chamber_y.shape}")
+        print(f"Chamber data loaded: {self.chamber_x.shape}, {self.chamber_y.shape}")
 
         # -------------------------------------------------------
-        # 1b. Filter chamber stations by spatial split
+        # 1b. Filter chamber stations by spatial split if needed
         # -------------------------------------------------------
         all_n_stations = self.chamber_x.shape[0]
 
-        # Get lat/lon for each station (first valid month)
+        # Get lat/lon for each datapoint (first valid month)
         station_lats = np.full(all_n_stations, np.nan)
         station_lons = np.full(all_n_stations, np.nan)
         for sid in range(all_n_stations):
@@ -123,19 +161,36 @@ class MethaneTNPDataGenerator(IterableDataset):
 
         if spatial_split is not None:
             if 'random' in spatial_split:
-                # Random 80/20 split with fixed seed
-                rng = np.random.RandomState(spatial_seed)
-                perm = rng.permutation(all_n_stations)
-                n_train = int(spatial_train_ratio * all_n_stations)
-                train_idx = np.sort(perm[:n_train])
-                test_idx = np.sort(perm[n_train:])
+                sample_sites = []
+                for i in range(len(self.chamber_x)):
+                    lat = self.chamber_x[i, 0, 1]
+                    lon = self.chamber_x[i, 0, 2]
+                    sample_sites.append(f"{lat:.4f}_{lon:.4f}")
+                
+                unique_sites = sorted(set(sample_sites))
+                site_to_idx = {s: i for i, s in enumerate(unique_sites)}
+                sample_site_ids = np.array([site_to_idx[s] for s in sample_sites])  # (N_samples,)
 
+                spatial_splits = spatial_kfold_split(len(unique_sites), n_splits=5, spatial_seed=spatial_seed)
+                (train_idx, test_idx) = spatial_splits[spatial_fold]
+                
+                # speedup by converting train/test site ids to sets for O(1) lookup
+                train_site_set = set(train_idx.tolist())
+                test_site_set = set(test_idx.tolist())
+                
+                train_mask = np.array([sample_site_ids[i] in train_site_set for i in range(len(self.chamber_x))])
+                test_mask = np.array([sample_site_ids[i] in test_site_set for i in range(len(self.chamber_x))])
+
+                train_sites = set(np.array(unique_sites)[train_idx])
+                test_sites = set(np.array(unique_sites)[test_idx])
+                assert len(train_sites & test_sites) == 0, "DATA LEAKAGE: overlapping sites!"
+
+                print(f"Spatial split (seed={spatial_seed}): fold {spatial_fold+1}/5, "
+                    f"{len(unique_sites)} sites -> {len(train_idx)} train, {len(test_idx)} test")
                 if spatial_split == 'random_train':
-                    keep_idx = train_idx
-                    print(f"Spatial random split: TRAIN {len(keep_idx)} stations")
+                    keep_idx = train_mask
                 else:
-                    keep_idx = test_idx
-                    print(f"Spatial random split: TEST {len(keep_idx)} stations")
+                    keep_idx = test_mask
 
             elif 'region' in spatial_split:
                 assert test_region is not None, "Must specify test_region for regional split"
@@ -149,10 +204,10 @@ class MethaneTNPDataGenerator(IterableDataset):
 
                 if spatial_split == 'region_train':
                     keep_idx = np.where(~in_region)[0]
-                    print(f"Regional split: TRAIN {len(keep_idx)} stations (excluding {test_region}: {in_region.sum()} stations)")
+                    print(f"Regional split: TRAIN {len(keep_idx)} datapoints (excluding {test_region}: {in_region.sum()} datapoints)")
                 else:
                     keep_idx = np.where(in_region)[0]
-                    print(f"Regional split: TEST {len(keep_idx)} stations (region: {test_region})")
+                    print(f"Regional split: TEST {len(keep_idx)} datapoints (region: {test_region})")
             else:
                 raise ValueError(f"Unknown spatial_split: {spatial_split}")
 
@@ -166,19 +221,10 @@ class MethaneTNPDataGenerator(IterableDataset):
             print(f"Using {len(station_indices)} specified station indices")
 
         self.n_chamber = self.chamber_x.shape[0]
-        print(f"Final chamber stations: {self.n_chamber}")
+        print(f"Final chamber datapoints: {self.n_chamber}")
         
         self.year_start = year_range[0]
         self.year_end = year_range[1]  # exclusive
-        # temporal filtering of chamber data
-        chamber_years = self.chamber_x[:, 0, 0]  # (N,) in years
-        chamber_years = time_feature_to_year(chamber_years)  # extract year
-        temporal_mask = (chamber_years >= self.year_start) & (chamber_years < self.year_end)
-        self.chamber_x = self.chamber_x[temporal_mask]
-        self.chamber_y = self.chamber_y[temporal_mask]
-        self.n_chamber = self.chamber_x.shape[0]
-        print(f"Chamber stations after temporal filtering: {self.n_chamber}") 
-        
         # -------------------------------------------------------
         # 2. Load TEM data and reconstruct 2D regular grid
         # -------------------------------------------------------
@@ -204,7 +250,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         lats = sample_coords[:, 1]  # index 1 = lat
         lons = sample_coords[:, 2]  # index 2 = lon
 
-        # Define the full regular grid
+        # Define the full regular grid manually
         self.unique_lats = np.arange(-55.5, 83.0 + 0.25, 0.5)  # 278 values
         self.unique_lons = np.arange(-179.5, 179.0 + 0.25, 0.5)  # 718 values
         self.n_lat = len(self.unique_lats)
@@ -213,8 +259,11 @@ class MethaneTNPDataGenerator(IterableDataset):
         print(f"Regular grid: {self.n_lat} x {self.n_lon} = {self.n_lat * self.n_lon}")
 
         # Build lookup: for each raw point, find its (i_lat, i_lon) in the grid
-        lat_indices = np.searchsorted(self.unique_lats, lats)
-        lon_indices = np.searchsorted(self.unique_lons, lons)
+        lat_indices = np.round((lats - (-55.5)) / 0.5).astype(int)
+        lon_indices = np.round((lons - (-179.5)) / 0.5).astype(int)
+
+        lat_indices = np.clip(lat_indices, 0, self.n_lat - 1)
+        lon_indices = np.clip(lon_indices, 0, self.n_lon - 1)
 
         # Validity mask: (N_lat, N_lon), True = has land data
         self.grid_mask = np.zeros((self.n_lat, self.n_lon), dtype=bool)
@@ -235,57 +284,57 @@ class MethaneTNPDataGenerator(IterableDataset):
         )
 
         for yr in range(self.n_years):
-            self.tem_x[yr, lat_indices, lon_indices, :, :] = \
-                tem_x_raw[yr, :, :, self.tem_input_vars]
+            self.tem_x[yr, lat_indices, lon_indices, :, :] = tem_x_raw[yr, :, :, self.tem_input_vars]
             self.tem_y[yr, lat_indices, lon_indices, :] = tem_y_raw[yr, :, :]
 
         print(f"TEM 2D grid: x={self.tem_x.shape}, y={self.tem_y.shape}")
 
         # -------------------------------------------------------
-        # 3. Pre-build the 2D coordinate grid (lat, lon)
-        #    This is shared across all years/months for xc_grid
-        # -------------------------------------------------------
-        # (N_lat, N_lon, 2) — just lat and lon, time added per-sample
-        lat_grid, lon_grid = np.meshgrid(self.unique_lats, self.unique_lons, indexing='ij')
-        self.coord_grid = np.stack([lat_grid, lon_grid], axis=-1).astype(np.float32)
-
-        # -------------------------------------------------------
-        # 4. Compute normalisation stats
+        # 3. Compute normalization stats
         # -------------------------------------------------------
         # Chamber x stats
-        cx_flat = self.chamber_x.reshape(-1, self.chamber_x.shape[-1])
-        self.chamber_x_mean = np.nanmean(cx_flat, axis=0).astype(np.float32)
-        self.chamber_x_std = (np.nanstd(cx_flat, axis=0) + 1e-8).astype(np.float32)
+        if 'train' in self.temporal_task or (spatial_split is not None and 'train' in spatial_split):
+            cx_flat = self.chamber_x.reshape(-1, self.chamber_x.shape[-1])
+            self.chamber_x_mean = np.nanmean(cx_flat, axis=0).astype(np.float32)
+            self.chamber_x_std = (np.nanstd(cx_flat, axis=0) + 1e-8).astype(np.float32)
 
-        # Chamber y stats
-        cy_flat = self.chamber_y.reshape(-1)
-        self.chamber_y_mean = np.nanmean(cy_flat).astype(np.float32)
-        self.chamber_y_std = (np.nanstd(cy_flat) + 1e-8).astype(np.float32)
+            # Chamber y stats
+            cy_flat = self.chamber_y.reshape(-1)
+            self.chamber_y_mean = np.nanmean(cy_flat).astype(np.float32)
+            self.chamber_y_std = (np.nanstd(cy_flat) + 1e-8).astype(np.float32)
 
-        # TEM x stats (only over valid points)
-        # Flatten valid points across years and months
-        valid_mask_expanded = self.grid_mask[None, :, :, None, None]  # broadcast
-        tem_x_valid = self.tem_x[np.broadcast_to(
-            valid_mask_expanded,
-            self.tem_x.shape
-        )].reshape(-1, n_input_vars)
-        self.tem_x_mean = tem_x_valid.mean(axis=0).astype(np.float32)
-        self.tem_x_std = (tem_x_valid.std(axis=0) + 1e-8).astype(np.float32)
+            # TEM x stats (only over valid points)
+            # Flatten valid points across years and months
+            valid_mask_expanded = self.grid_mask[None, :, :, None, None]  # broadcast
+            tem_x_valid = self.tem_x[np.broadcast_to(
+                valid_mask_expanded,
+                self.tem_x.shape
+            )].reshape(-1, n_input_vars)
+            self.tem_x_mean = tem_x_valid.mean(axis=0).astype(np.float32)
+            self.tem_x_std = (tem_x_valid.std(axis=0) + 1e-8).astype(np.float32)
 
-        # TEM y stats (only over valid points)
-        valid_mask_y = self.grid_mask[None, :, :, None]
-        tem_y_valid = self.tem_y[np.broadcast_to(
-            valid_mask_y,
-            self.tem_y.shape
-        )].reshape(-1)
-        self.tem_y_mean = tem_y_valid.mean().astype(np.float32)
-        self.tem_y_std = (tem_y_valid.std() + 1e-8).astype(np.float32)
+            # TEM y stats (only over valid points)
+            valid_mask_y = self.grid_mask[None, :, :, None]
+            tem_y_valid = self.tem_y[np.broadcast_to(
+                valid_mask_y,
+                self.tem_y.shape
+            )].reshape(-1)
+            self.tem_y_mean = tem_y_valid.mean().astype(np.float32)
+            self.tem_y_std = (tem_y_valid.std() + 1e-8).astype(np.float32)
 
-        print(f"Normalization stats computed.")
-        print(f"  TEM x mean: {self.tem_x_mean}, std: {self.tem_x_std}")
-        print(f"  TEM y mean: {self.tem_y_mean:.4f}, std: {self.tem_y_std:.4f}")
+            print(f"Normalization stats computed.")
+            print(f"  TEM x mean: {self.tem_x_mean}, std: {self.tem_x_std}")
+            print(f"  TEM y mean: {self.tem_y_mean:.4f}, std: {self.tem_y_std:.4f}")
+        elif self.normalization_stats is not None: # test set normalization: use pre-computed stats
+            self.chamber_x_mean, self.chamber_x_std = self.normalization_stats.chamber_x_mean, self.normalization_stats.chamber_x_std
+            self.chamber_y_mean, self.chamber_y_std = self.normalization_stats.chamber_y_mean, self.normalization_stats.chamber_y_std
 
-        print("Pre-caching normalized TEM grids...")
+            self.tem_x_mean, self.tem_x_std = self.normalization_stats.tem_x_mean, self.normalization_stats.tem_x_std
+            self.tem_y_mean, self.tem_y_std = self.normalization_stats.tem_y_mean, self.normalization_stats.tem_y_std
+        else:
+            raise ValueError("Normalization stats is not provided. Please provide pre-computed stats from the training set.")
+
+        print("Pre-caching normalized data grids...")
         self.tem_x_normed = torch.as_tensor(
             (self.tem_x - self.tem_x_mean) / self.tem_x_std, 
             dtype=torch.float32
@@ -300,19 +349,21 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.chamber_x_normed = torch.as_tensor(
             (chamber_x_clean - self.chamber_x_mean) / self.chamber_x_std,
             dtype=torch.float32
-        )  # (1682, 12, 3)
+        )  # (V, 12, 3)
         self.chamber_y_normed = torch.as_tensor(
             (chamber_y_clean - self.chamber_y_mean) / self.chamber_y_std,
             dtype=torch.float32
-        )  # (1682, 12)
+        )  # (V, 12)
 
         self.chamber_valid = torch.as_tensor(
             ~np.isnan(self.chamber_x).any(axis=2) & ~np.isnan(self.chamber_y),
             dtype=torch.bool
-        )  # (1682, 12)
+        )  # (V, 12)
+
+        print("Data generator initialized.")
 
     # ----------------------------------------------------------
-    # Normalisation helpers
+    # NormaliZation helpers
     # ----------------------------------------------------------
     def _norm_chamber_x(self, x: np.ndarray) -> torch.Tensor:
         return torch.as_tensor(
@@ -459,6 +510,18 @@ class MethaneTNPDataGenerator(IterableDataset):
             vt=vt,
         )
 
+    def get_normalization_stats(self) -> normalization_stats:
+        return normalization_stats(
+            chamber_x_mean=self.chamber_x_mean,
+            chamber_x_std=self.chamber_x_std,
+            chamber_y_mean=self.chamber_y_mean,
+            chamber_y_std=self.chamber_y_std,
+            tem_x_mean=self.tem_x_mean,
+            tem_x_std=self.tem_x_std,
+            tem_y_mean=self.tem_y_mean,
+            tem_y_std=self.tem_y_std,
+        )
+    
     # ----------------------------------------------------------
     # Utility: pad variable-length tensors and stack
     # ----------------------------------------------------------
@@ -495,6 +558,70 @@ class MethaneTNPDataGenerator(IterableDataset):
 # Quick test
 # ============================================================
 if __name__ == "__main__":
+    # t_gen = MethaneTNPDataGenerator(
+    #     samples_per_epoch=32,
+    #     batch_size=4,
+    #     min_pc=0.0001,
+    #     max_pc=0.30,
+    #     pt=1.0,
+    #     chamber_dir="../../../data_processed/chamber/all/",
+    #     tem_dir="../../../data_processed/TEM/full/",
+    #     tem_input_vars=slice(0, 3),
+    #     year_range=(1979, 2019),
+    #     temporal_task='temporal_train',
+    # )
+    # normalization_stats = normalization_stats(
+    #     chamber_x_mean=t_gen.chamber_x_mean,
+    #     chamber_x_std=t_gen.chamber_x_std,
+    #     chamber_y_mean=t_gen.chamber_y_mean,
+    #     chamber_y_std=t_gen.chamber_y_std,
+    #     tem_x_mean=t_gen.tem_x_mean,
+    #     tem_x_std=t_gen.tem_x_std,
+    #     tem_y_mean=t_gen.tem_y_mean,
+    #     tem_y_std=t_gen.tem_y_std,
+    # )
+
+    # gen = MethaneTNPDataGenerator(
+    #     samples_per_epoch=32,
+    #     batch_size=4,
+    #     min_pc=0.0001,
+    #     max_pc=0.30,
+    #     pt=1.0,
+    #     chamber_dir="../../../data_processed/chamber/all/",
+    #     tem_dir="../../../data_processed/TEM/full/",
+    #     tem_input_vars=slice(0, 3),
+    #     year_range=(1979, 2019),
+    #     temporal_task='temporal_test',
+    #     normalization_stats=normalization_stats,  # use training stats for test set
+    # )
+
+    t_gen = MethaneTNPDataGenerator(
+        samples_per_epoch=32,
+        batch_size=4,
+        min_pc=0.0001,
+        max_pc=0.30,
+        pt=1.0,
+        chamber_dir="../../../data_processed/chamber/all/",
+        tem_dir="../../../data_processed/TEM/full/",
+        tem_input_vars=slice(0, 3),
+        year_range=(1979, 2019),
+        temporal_task='spatial',
+        spatial_split='random_train',
+        spatial_seed=42,
+        spatial_fold=1,
+    )
+
+    normalization_stats = normalization_stats(
+        chamber_x_mean=t_gen.chamber_x_mean,
+        chamber_x_std=t_gen.chamber_x_std,
+        chamber_y_mean=t_gen.chamber_y_mean,
+        chamber_y_std=t_gen.chamber_y_std,
+        tem_x_mean=t_gen.tem_x_mean,
+        tem_x_std=t_gen.tem_x_std,
+        tem_y_mean=t_gen.tem_y_mean,
+        tem_y_std=t_gen.tem_y_std,
+    )
+
     gen = MethaneTNPDataGenerator(
         samples_per_epoch=32,
         batch_size=4,
@@ -505,6 +632,11 @@ if __name__ == "__main__":
         tem_dir="../../../data_processed/TEM/full/",
         tem_input_vars=slice(0, 3),
         year_range=(1979, 2019),
+        temporal_task='spatial',
+        spatial_split='random_test',
+        spatial_seed=42,
+        spatial_fold=1,
+        normalization_stats=normalization_stats,  # use training stats for test set
     )
 
     import numpy as np
@@ -526,10 +658,10 @@ if __name__ == "__main__":
     ax.scatter(lons, lats, s=5, alpha=0.6)
     ax.set_xlabel('Longitude')
     ax.set_ylabel('Latitude')
-    ax.set_title(f'Chamber Station Distribution ({len(lats)} stations)')
+    ax.set_title(f'Chamber Datapoint Distribution ({len(lats)} datapoints)')
     ax.grid(True, alpha=0.3)
 
-    # Annotate station counts per region
+    # Annotate datapoint counts per region
     for name, lat_range, lon_range in [
         ('North America', (15, 75), (-170, -50)),
         ('South America', (-60, 15), (-90, -30)),
@@ -540,8 +672,8 @@ if __name__ == "__main__":
     ]:
         mask = (lats >= lat_range[0]) & (lats <= lat_range[1]) & \
             (lons >= lon_range[0]) & (lons <= lon_range[1])
-        print(f"{name}: {mask.sum()} stations")
+        print(f"{name}: {mask.sum()} datapoints")
 
     plt.tight_layout()
-    plt.savefig('station_distribution.png', dpi=150)
+    plt.savefig('datapoint_distribution.png', dpi=150)
     plt.show()

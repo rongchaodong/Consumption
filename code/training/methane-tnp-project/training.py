@@ -5,6 +5,7 @@ import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP 
 import logging
+from utils import eval_temporal, eval_spatial_random, eval_spatial_region
 
 parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
@@ -54,8 +55,17 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=1024, batch_size=4,
-            year_range=(1979, 2014),   # training: 1979-2013
-            tem_input_vars=slice(0, d_x)
+            year_range=(1979, 2019),   # training: 1979-2019 data for TEM
+            tem_input_vars=slice(0, d_x),
+            temporal_task='temporal_train',
+        )
+        normalization_stats = training_generator.get_normalization_stats()
+        test_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            year_range=(1979, 2019), 
+            tem_input_vars=slice(0, d_x),
+            temporal_task='temporal_test',
+            normalization_stats=normalization_stats,  # use training stats for test set
         )
     elif scenario == 'spatial_random':
         # =============================================
@@ -63,10 +73,23 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # =============================================
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=1024, batch_size=4,
+            temporal_task='spatial',
             spatial_split='random_train',
             spatial_seed=42,
             spatial_train_ratio=0.8,
             tem_input_vars=slice(0, d_x),
+            spatial_fold=1, 
+        )
+        normalization_stats = training_generator.get_normalization_stats()
+        test_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            temporal_task='spatial',
+            spatial_split='random_test',
+            spatial_seed=42,
+            spatial_train_ratio=0.8,
+            tem_input_vars=slice(0, d_x),
+            spatial_fold=1, 
+            normalization_stats=normalization_stats,  # use training stats for test set
         )
     elif scenario == 'spatial_region':
         # =============================================
@@ -74,12 +97,23 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # =============================================
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=1024, batch_size=4,
+            temporal_task='spatial',
             spatial_split='region_train',
             test_region='europe',
             tem_input_vars=slice(0, d_x),
         )
+        normalization_stats = training_generator.get_normalization_stats()
+        test_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=256, batch_size=4,
+            temporal_task='spatial',
+            spatial_split='region_test',
+            test_region='europe',
+            tem_input_vars=slice(0, d_x),
+            normalization_stats=normalization_stats,  # use training stats for test set
+        )
 
     train_gen = training_generator
+    test_gen = test_generator
 
     # =============================================
     # Model
@@ -209,16 +243,19 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     # =============================================
     # Evaluation on test set
     # =============================================
-    # print("Evaluating on test set...")
-    # logger.info("Evaluating on test set...")
-    # model.eval()
-    # if scenario == 'temporal':
-    #     eval_temporal(model, test_gen, device, logger)
-    # elif scenario == 'spatial_random':
-    #     eval_spatial_random(model, test_gen, device, logger)
-    # elif scenario == 'spatial_region':
-    #     eval_spatial_region(model, test_gen, device, logger)
-    # logger.info("Evaluation complete.")
+    print("Evaluating on test set...")
+    logger.info("Evaluating on test set...")
+    model.eval()
+    with torch.no_grad():
+
+        if scenario == 'temporal':
+            eval_temporal(model, test_gen, device, logger)
+        elif scenario == 'spatial_random':
+            eval_spatial_random(model, test_gen, device, logger)
+        elif scenario == 'spatial_region':
+            eval_spatial_region(model, test_gen, device, logger)
+        logger.info("Evaluation complete.")
+        print("Evaluation complete.")
 
 
 if __name__ == "__main__":
