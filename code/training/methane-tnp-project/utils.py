@@ -1,7 +1,25 @@
 import torch
 import os
+import numpy as np
+from sklearn.metrics import r2_score, mean_squared_error
 
-def predict_all_stations(model, gen, device, year_filter=None,
+def time_feature_to_year_month(time_val):
+    """Convert time feature back to year and month."""
+    month_total = int(round(time_val))  # 1-based month count from 1950-01
+    year = 1950 + (month_total - 1) // 12
+    month = (month_total - 1) % 12  # 0-based month index
+    return year, month
+
+
+def compute_overall_metrics(all_pred, all_true):
+    """Compute overall R2, RMSE, NRMSE"""
+    mask = ~np.isnan(all_true) & ~np.isnan(all_pred)
+    rmse = np.sqrt(mean_squared_error(all_true[mask], all_pred[mask]))
+    nrmse = rmse / np.mean(all_true[mask])
+    r2 = r2_score(all_true[mask], all_pred[mask])
+    return r2, rmse, nrmse
+
+def predict_all_stations(model, gen, train_gen, device,
                          target_station_ids=None, context_station_ids=None,
                          no_context=False):
     """
@@ -10,8 +28,8 @@ def predict_all_stations(model, gen, device, year_filter=None,
     Args:
         model: trained model
         gen: data generator (needs full data loaded for normalization and TEM)
+        train_gen: training data generator (get context from training data)
         device: cuda/cpu
-        year_filter: (min_year, max_year) tuple, only evaluate stations in this range. None=all
         target_station_ids: only evaluate these stations as targets. None=all
         context_station_ids: only use these stations as context. None=all except target
         no_context: if True, do not use any off-grid context (only TEM grid)
@@ -46,28 +64,27 @@ def predict_all_stations(model, gen, device, year_filter=None,
         sample_time = time_vals[first_valid[0]]
         year, _ = time_feature_to_year_month(sample_time)
 
-        # Year filter
-        if year_filter is not None:
-            if year < year_filter[0] or year > year_filter[1]:
-                skipped += 1
-                continue
+        # # Year filter
+        # if year_filter is not None:
+        #     if year < year_filter[0] or year > year_filter[1]:
+        #         skipped += 1
+        #         continue
 
-        # TEM year range check
+        # TEM year range check, TODO: add 19-25 TEM data
         if year < gen.year_start or year >= gen.year_end:
             # If gen does not have TEM for this year, need to use the full gen
-            skipped += 1
-            continue
+            year = gen.year_end - 1
 
         eval_year_idx = year - gen.year_start
 
         lat = gen.chamber_x[sid, 0, 1]
         lon = gen.chamber_x[sid, 0, 2]
-        if np.isnan(lat) or np.isnan(lon):
-            for m in range(12):
-                if not np.isnan(gen.chamber_x[sid, m, 1]):
-                    lat = gen.chamber_x[sid, m, 1]
-                    lon = gen.chamber_x[sid, m, 2]
-                    break
+        # if np.isnan(lat) or np.isnan(lon):
+        #     for m in range(12):
+        #         if not np.isnan(gen.chamber_x[sid, m, 1]):
+        #             lat = gen.chamber_x[sid, m, 1]
+        #             lon = gen.chamber_x[sid, m, 2]
+        #             break
 
         preds_12 = []
         trues_12 = []
@@ -83,40 +100,35 @@ def predict_all_stations(model, gen, device, year_filter=None,
             yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1).unsqueeze(0).to(device)
 
             # --- Chamber data for this month ---
-            chamber_x_month = gen.chamber_x[:, month, :]
-            chamber_y_month = gen.chamber_y[:, month]
+            context_chamber_x_month = train_gen.chamber_x[:, month, :]
+            context_chamber_y_month = train_gen.chamber_y[:, month]
+            context_valid_mask = (~np.isnan(context_chamber_x_month).any(axis=1)) & \
+                        (~np.isnan(context_chamber_y_month))
 
-            valid_all = (~np.isnan(chamber_x_month).any(axis=1)) & \
-                        (~np.isnan(chamber_y_month))
-
-            chamber_x_month = np.nan_to_num(chamber_x_month, nan=0.0)
-            chamber_y_month = np.nan_to_num(chamber_y_month, nan=0.0)
+            chamber_x_month = np.nan_to_num(context_chamber_x_month, nan=0.0)
+            chamber_y_month = np.nan_to_num(context_chamber_y_month, nan=0.0)
 
             cx = gen._norm_chamber_x(chamber_x_month)
             cy = gen._norm_chamber_y(chamber_y_month)
 
-            # Context: use specified context stations, or all other stations
-            if no_context:
-                # No off-grid context: only TEM grid information
-                xc_off = torch.zeros(1, 0, cx.shape[-1]).to(device)
-                yc_off = torch.zeros(1, 0, 1).to(device)
-            else:
-                other_mask = torch.ones(n_stations, dtype=torch.bool)
-                other_mask[sid] = False
-                if context_station_ids is not None:
-                    ctx_mask = torch.zeros(n_stations, dtype=torch.bool)
-                    ctx_mask[context_station_ids] = True
-                    ctx_mask[sid] = False  # never put the target itself in context
-                    context_mask = ctx_mask & torch.as_tensor(valid_all)
-                else:
-                    context_mask = other_mask & torch.as_tensor(valid_all)
+            target_chamber_x_month = gen.chamber_x[:, month, :]
+            target_chamber_y_month = gen.chamber_y[:, month]
+            target_valid_mask = ~np.isnan(target_chamber_x_month).any(axis=1) & \
+                                ~np.isnan(target_chamber_y_month)
+            
+            chamber_x_month = np.nan_to_num(target_chamber_x_month, nan=0.0)
+            chamber_y_month = np.nan_to_num(target_chamber_y_month, nan=0.0)
 
-                xc_off = cx[context_mask].unsqueeze(0).to(device)
-                yc_off = cy[context_mask].unsqueeze(-1).unsqueeze(0).to(device)
+            tx = gen._norm_chamber_x(chamber_x_month)
+            ty = gen._norm_chamber_y(chamber_y_month)
 
-            xt = cx[sid:sid + 1].unsqueeze(0).to(device)
-            yt_true_norm = cy[sid].item()
-            is_valid = valid_all[sid]
+
+            xc_off = cx[context_valid_mask].unsqueeze(0).to(device)
+            yc_off = cy[context_valid_mask].unsqueeze(-1).unsqueeze(0).to(device)
+
+            xt = tx[sid:sid + 1].unsqueeze(0).to(device)
+            yt_true_norm = ty[sid].item()
+            is_valid = target_valid_mask[sid]
 
             with torch.no_grad():
                 dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
@@ -172,29 +184,21 @@ def predict_all_stations(model, gen, device, year_filter=None,
     return results, all_pred, all_true
 
 
-def eval_temporal(model, test_generator, device, logger):
+def eval_temporal(model, test_generator, train_generator, device, logger):
     save_dir = "./figures/temporal_extrapolation_with_vars"
     os.makedirs(save_dir, exist_ok=True)
 
     print("=== Temporal Extrapolation: Test on 2014-2018 ===")
     results, all_pred, all_true = predict_all_stations(
-        model, test_generator, device, year_filter=(2014, 2018), no_context=False
+        model, test_generator, train_generator, device
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
+    logger.info(f"Temporal Extrapolation | R²: {r2:.4f} | RMSE: {rmse:.4f} | NRMSE: {nrmse:.4f}")
 
-    print("=== Temporal Extrapolation w/o Context: Test on 2014-2018 ===")
-    results, all_pred, all_true = temporal_predict_all_stations(
-        model, test_generator, device, year_filter=(2014, 2018), two_stage=True
-    )
-
-    r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
-    print(f"\nOverall R²: {r2:.4f}")
-    print(f"Overall RMSE: {rmse:.4f}")
-
-    # Plot each station
-    for res in results:
-        if not np.isnan(res['r2']):
-            plot_station(res, save_dir)
+    # # Plot each station
+    # for res in results:
+    #     if not np.isnan(res['r2']):
+    #         plot_station(res, save_dir)
