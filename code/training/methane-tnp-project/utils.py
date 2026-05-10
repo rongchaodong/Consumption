@@ -70,7 +70,7 @@ def plot_station(result, save_dir):
     plt.close()
 
 def predict_all_stations(model, gen, train_gen, device,
-                         target_station_ids=None):
+                         target_station_ids=None, use_temporal=True):
     """
     Predict all 12 months for each station (or stations in a specified year range).
     
@@ -80,7 +80,8 @@ def predict_all_stations(model, gen, train_gen, device,
         train_gen: training data generator (get context from training data)
         device: cuda/cpu
         target_station_ids: only evaluate these stations as targets. None=all
-    
+        use_temporal: whether to use temporal model
+
     Returns:
         results: list of dict, one dict per station containing predictions, true values, metrics, etc.
         all_pred: all valid predicted values (denormalized)
@@ -102,6 +103,7 @@ def predict_all_stations(model, gen, train_gen, device,
 
     for sid in eval_sids:
         # --- Infer year from time variable ---
+        h = None
         time_vals = gen.chamber_x[sid, :, 0]
         first_valid = np.where(~np.isnan(time_vals))[0]
         if len(first_valid) == 0:
@@ -134,9 +136,15 @@ def predict_all_stations(model, gen, train_gen, device,
             xc_grid = gen._norm_tem_x(tem_x_slice).unsqueeze(0).to(device)
             yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1).unsqueeze(0).to(device)
 
-            # --- Chamber data for this month ---
-            context_chamber_x_month = train_gen.chamber_x[:, month, :]
-            context_chamber_y_month = train_gen.chamber_y[:, month]
+            # --- Context Chamber data for this month ---
+            if use_temporal:
+                target_time_val = (year - 1950) * 12 + month + 1
+                current_year_mask = train_gen.chamber_x[:, month, 0] == target_time_val
+                context_chamber_x_month = train_gen.chamber_x[current_year_mask, month, :]
+                context_chamber_y_month = train_gen.chamber_y[current_year_mask, month]
+            else:
+                context_chamber_x_month = train_gen.chamber_x[:, month, :]
+                context_chamber_y_month = train_gen.chamber_y[:, month]
             context_valid_mask = (~np.isnan(context_chamber_x_month).any(axis=1)) & \
                         (~np.isnan(context_chamber_y_month))
 
@@ -166,7 +174,10 @@ def predict_all_stations(model, gen, train_gen, device,
             is_valid = target_valid_mask[sid]
 
             with torch.no_grad():
-                dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
+                if use_temporal:
+                    dist, driver_dist, methane_from_driver, h = model.forward_single_month(xc_grid, yc_grid, xc_off, yc_off, xt, h)
+                else:
+                    dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
 
             pred_norm = dist.loc[0, 0, 0].cpu().item()
             std_norm = dist.scale[0, 0, 0].cpu().item()
@@ -220,21 +231,21 @@ def predict_all_stations(model, gen, train_gen, device,
     return results, all_pred, all_true
 
 
-def eval_temporal(model, test_generator, train_generator, device, logger=None, plot=False, save_dir=None):
+def eval_temporal(model, test_generator, train_generator, device, logger=None, plot=False, save_dir=None, use_temporal=True):
     if save_dir is None:
         save_dir = "./figures/default_figures"
     os.makedirs(save_dir, exist_ok=True)
 
-    print("=== Temporal Extrapolation: Test on 2014-2018 ===")
+    print("=== Evaluation ===")
     results, all_pred, all_true = predict_all_stations(
-        model, test_generator, train_generator, device
+        model, test_generator, train_generator, device, use_temporal=use_temporal
     )
 
     r2, rmse, nrmse = compute_overall_metrics(all_pred, all_true)
     print(f"\nOverall R²: {r2:.4f}")
     print(f"Overall RMSE: {rmse:.4f}")
     if logger is not None:
-        logger.info(f"Temporal Extrapolation | R²: {r2:.4f} | RMSE: {rmse:.4f} | NRMSE: {nrmse:.4f}")
+        logger.info(f"Evaluation | R²: {r2:.4f} | RMSE: {rmse:.4f} | NRMSE: {nrmse:.4f}")
 
     # # Plot each station
     if plot:

@@ -5,16 +5,17 @@ import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP 
 import logging
-from utils import eval_temporal
+from utils import eval_temporal, time_feature_to_year_month
 import numpy as np
 
 parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
 parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, transformer")
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
+parser.add_argument("--use_temporal", action="store_true", help="Enable temporal GRU in TNP")
 args = parser.parse_args()
 
-def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0):
+def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
     # =============================================
     # Config
     # =============================================
@@ -22,11 +23,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     print(f"Using device: {device}")
 
     # Data
-    samples_per_epoch = 1024
+    samples_per_epoch = 128 if use_temporal else 1024
     batch_size = 4  
-    min_pc = 0.0001
-    max_pc = 0.30
-    pt = 1.0
 
     # Model
     if with_env == 'with_vars':
@@ -44,10 +42,6 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     log_interval = 10
     save_dir = "./checkpoints"
     os.makedirs(save_dir, exist_ok=True)
-
-    # =============================================
-    # Data
-    # =============================================
     print("Loading data...")
 
     # =============================================
@@ -55,7 +49,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     # =============================================
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=1024, batch_size=4,
+            samples_per_epoch=samples_per_epoch, batch_size=4,
             year_range=(1979, 2019),   # training: 1979-2019 data for TEM
             tem_input_vars=slice(0, d_x),
             temporal_task='temporal_train',
@@ -73,7 +67,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Spatial Random Split
         # =============================================
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=1024, batch_size=4,
+            samples_per_epoch=samples_per_epoch, batch_size=4,
             temporal_task='spatial',
             spatial_split='random_train',
             spatial_seed=42,
@@ -95,7 +89,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Spatial Regional Split 
         # =============================================
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=1024, batch_size=4,
+            samples_per_epoch=samples_per_epoch, batch_size=4,
             temporal_task='spatial',
             spatial_split='region_train',
             test_region='europe',
@@ -114,14 +108,12 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     train_gen = training_generator
     test_gen = test_generator
 
-    # =============================================
-    # Model
-    # =============================================
     model = PseudoTokenTNP(
         d_x=d_x,
         d_y=d_y,
         d_model=d_model,
         use_driver_consistency=False,  # Set to True to enable driver consistency loss
+        use_temporal=use_temporal,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -132,9 +124,123 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     scaler = torch.amp.GradScaler('cuda')
 
-    # =============================================
-    # Training loop
-    # =============================================
+    if use_temporal:
+        train_with_temporal(model, train_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+    else:
+        spatial_train_only(train_gen, device, model, num_epochs, optimizer, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+
+    print("Evaluating on test set...")
+    logger.info("Evaluating on test set...")
+    if use_temporal:
+        model_path = f"TNP_model_{scenario}_{with_env}_temporal.pt"
+    else:
+        model_path = f"TNP_model_{scenario}_{with_env}_spatial_only.pt"
+    model.load_state_dict(torch.load(os.path.join(save_dir, model_path), map_location=device, weights_only=True))
+
+    rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=use_temporal)
+    logger.info("Evaluation complete.")
+    print("Evaluation complete.")
+    return rmse, r2
+
+def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
+    n_chamber = gen.n_chamber
+
+    valid_sids_for_year = []
+    # TODO: I really need to add TEM data after 2019
+    max_chamber_year = 2024
+    
+    while len(valid_sids_for_year) < 2:
+        yi = np.random.randint(gen.year_start, max_chamber_year + 1)
+        valid_sids_for_year = []
+        
+        for sid in range(n_chamber):
+            time_vals = gen.chamber_x[sid, :, 0]
+            first_valid = np.where(~np.isnan(time_vals))[0]
+            if len(first_valid) > 0:
+                y, _ = time_feature_to_year_month(time_vals[first_valid[0]])
+                if y == yi:
+                    valid_sids_for_year.append(sid)
+                    
+    valid_sids_for_year = np.array(valid_sids_for_year)
+
+    if yi >= gen.year_end:
+        tem_year_idx = (gen.year_end - 1) - gen.year_start
+    else:
+        tem_year_idx = yi - gen.year_start
+
+    pc = np.random.uniform(min_pc, max_pc)
+
+    months_data = []
+    
+    for month in range(12):
+        xg = gen._norm_tem_x(gen.tem_x[tem_year_idx, :, :, month, :])       # (H, W, d_x)
+        yg = gen._norm_tem_y(gen.tem_y[tem_year_idx, :, :, month]).unsqueeze(-1)  # (H, W, 1)
+        
+        xc_grid = xg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
+        yc_grid = yg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
+
+        cx_month_all = gen.chamber_x[valid_sids_for_year, month, :]
+        cy_month_all = gen.chamber_y[valid_sids_for_year, month]
+        valid_mask = (~np.isnan(cx_month_all).any(axis=1)) & (~np.isnan(cy_month_all))
+        
+        valid_sids_this_month = valid_sids_for_year[valid_mask]
+        n_valid_this_month = len(valid_sids_this_month)
+
+        if n_valid_this_month < 2:
+            print(f"Warning: Year {yi} Month {month+1} has only {n_valid_this_month} valid stations. Using empty context/target.")
+            d_x_feat = gen.chamber_x.shape[-1]
+            months_data.append({
+                'xc_grid': xc_grid, 'yc_grid': yc_grid,
+                'xc_off': torch.zeros(batch_size, 0, d_x_feat, device=device),
+                'yc_off': torch.zeros(batch_size, 0, 1, device=device),
+                'xt': torch.zeros(batch_size, 0, d_x_feat, device=device),
+                'yt': torch.zeros(batch_size, 0, 1, device=device),
+                'vt': torch.zeros(batch_size, 0, dtype=torch.bool, device=device)
+            })
+            continue
+
+        n_context = max(1, int(pc * n_valid_this_month))
+        if n_context >= n_valid_this_month: 
+            n_context = n_valid_this_month - 1
+        n_target = n_valid_this_month - n_context
+
+        batch_xc_off, batch_yc_off = [], []
+        batch_xt, batch_yt, batch_vt = [], [], []
+
+        for b in range(batch_size):
+            perm = np.random.permutation(n_valid_this_month)
+            context_idx = perm[:n_context]
+            target_idx = perm[n_context:]
+
+            sids_c = valid_sids_this_month[context_idx]
+            sids_t = valid_sids_this_month[target_idx]
+
+            cx_clean = gen.chamber_x[sids_c, month, :]
+            cy_clean = gen.chamber_y[sids_c, month]
+            batch_xc_off.append(gen._norm_chamber_x(cx_clean))
+            batch_yc_off.append(gen._norm_chamber_y(cy_clean).unsqueeze(-1))
+
+            tx_clean = gen.chamber_x[sids_t, month, :]
+            ty_clean = gen.chamber_y[sids_t, month]
+            batch_xt.append(gen._norm_chamber_x(tx_clean))
+            batch_yt.append(gen._norm_chamber_y(ty_clean).unsqueeze(-1))
+            
+            batch_vt.append(torch.ones(n_target, dtype=torch.bool)) 
+
+        months_data.append({
+            'xc_grid': xc_grid,
+            'yc_grid': yc_grid,
+            'xc_off': torch.stack(batch_xc_off).to(device),
+            'yc_off': torch.stack(batch_yc_off).to(device),
+            'xt': torch.stack(batch_xt).to(device),
+            'yt': torch.stack(batch_yt).to(device),
+            'vt': torch.stack(batch_vt).to(device),
+        })
+
+    return months_data
+
+def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device, model: PseudoTokenTNP, 
+                       num_epochs: int, optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
     print("Starting training...")
     logger.info("Starting training...")
     best_loss = float("inf")
@@ -234,21 +340,118 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Save best
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}.pt"))
+            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
 
     print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
     logger.info(f"Training complete. Best NLL: {best_loss:.4f}")
 
-    # =============================================
-    # Evaluation on test set
-    # =============================================
-    print("Evaluating on test set...")
-    logger.info("Evaluating on test set...")
 
-    rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger)
-    logger.info("Evaluation complete.")
-    print("Evaluation complete.")
-    return rmse, r2
+def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
+                         samples_per_epoch: int, batch_size: int,
+                         optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
+    print("Starting training...")
+    logger.info("Starting training...")
+    best_loss = float("inf")
+    n_batches_per_epoch = samples_per_epoch // batch_size
+
+    for epoch in range(1, num_epochs + 1):
+        model.train()
+        epoch_loss = 0.0
+        epoch_batches = 0
+        t0 = time.time()
+
+        for batch in range(n_batches_per_epoch):
+            # --- Sample a year-batch: list of 12 month-dicts ---
+            months_data = sample_year_batch(train_gen, batch_size, device)
+
+            optimizer.zero_grad()
+
+            h = None # initial hidden state for each year
+            total_nll = torch.tensor(0.0, device=device)
+            total_valid = 0
+
+            for month in range(12):
+                md = months_data[month]
+
+                has_valid_targets = md['vt'].any()
+                with torch.amp.autocast('cuda'):
+                    dist, driver_dist, methane_from_drivers, h = \
+                        model.forward_single_month(
+                            md['xc_grid'], md['yc_grid'],
+                            md['xc_off'], md['yc_off'],
+                            md['xt'], h_prev=h,
+                        )
+
+                    # --- NLL loss, masked over valid targets ---
+                    log_probs = dist.log_prob(md['yt'])          # (B, Nt, d_y)
+                    valid_mask = md['vt'].unsqueeze(-1).expand_as(log_probs)
+                    n_valid = valid_mask.sum().clamp(min=1)
+                    month_nll = -(log_probs * valid_mask).sum() / n_valid
+
+                    if driver_dist is not None:
+                        # ---Add driver loss ---
+                        xt_drivers = md['xt'][..., 3:] # (B, max_Nt, d_x-3=19)
+                        driver_log_probs = driver_dist.log_prob(xt_drivers)  # (B, max_Nt, d_drivers)
+                        driver_valid_exp = valid_mask.unsqueeze(-1).expand_as(driver_log_probs)
+                        n_valid_d = driver_valid_exp.sum().clamp(min=1)
+                        driver_nll = -(driver_log_probs * driver_valid_exp).sum() / n_valid_d
+
+                        # ---add methane-from-driver loss ---
+                        methane_log_probs = methane_from_drivers.log_prob(md['yt'])  # (B, max_Nt, d_y)
+                        methane_valid_exp = valid_mask.unsqueeze(-1).expand_as(methane_log_probs)
+                        n_valid_m = methane_valid_exp.sum().clamp(min=1)
+                        methane_nll = -(methane_log_probs * methane_valid_exp).sum() / n_valid_m
+
+                        weight_driver_loss = 0.01
+                        weight_methane_loss = 0.05
+                        nll = month_nll + weight_driver_loss * driver_nll + weight_methane_loss * methane_nll
+                    else:
+                        driver_nll = torch.tensor(0.0)
+                        methane_nll = torch.tensor(0.0)
+                        nll = month_nll
+                    
+                if has_valid_targets:
+                    total_nll = total_nll + nll
+                    total_valid += 1
+
+            # Average over months
+            if total_valid > 0:
+                nll = total_nll / max(total_valid, 1)
+
+                scaler.scale(nll).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+
+                epoch_loss += nll.item()
+                epoch_batches += 1
+            else:
+                print(f"Warning: epoch {epoch} batch {batch} - No valid targets in this batch. Skipping backward step.")
+                optimizer.zero_grad()
+
+        avg_loss = epoch_loss / max(epoch_batches, 1)
+        elapsed = time.time() - t0
+
+        if epoch % log_interval == 0 or epoch == 1:
+            print(
+                f"Epoch {epoch:4d}/{num_epochs} | "
+                f"NLL: {avg_loss:.4f} | "
+                f"Time: {elapsed:.1f}s | "
+                f"Batches: {epoch_batches}"
+            )
+        logger.info(
+            f"Epoch {epoch:4d}/{num_epochs} | "
+            f"NLL: {avg_loss:.4f} | "
+            f"Time: {elapsed:.1f}s | "
+            f"Batches: {epoch_batches}"
+        )
+
+        if avg_loss < best_loss:
+            best_loss = avg_loss
+            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))
+
+    return best_loss
 
 
 if __name__ == "__main__":
@@ -256,8 +459,9 @@ if __name__ == "__main__":
     
     scenario = args.task
     env_flag = "with_vars" if args.with_env else "no_vars"
+    usetemporal_flag = "temporal" if args.use_temporal else "spatial_only"
     logging.basicConfig(
-        filename=f"logs/{args.model}_{scenario}_{env_flag}.log" if scenario else "logs/training-unknown.log", 
+        filename=f"logs/{args.model}_{scenario}_{env_flag}_{usetemporal_flag}.log" if scenario else "logs/training-unknown.log", 
         filemode="a",
         format="%(asctime)s - %(levelname)s - %(message)s",
         level=logging.INFO 
@@ -267,13 +471,13 @@ if __name__ == "__main__":
     if model == 'TNP':
         logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
         if scenario == 'temporal':
-            train(logger=logger, scenario=scenario, with_env=env_flag)
+            train(logger=logger, scenario=scenario, with_env=env_flag, use_temporal=args.use_temporal)
         else:
             rmses = []
             r2s = []
             for fold in range(5):
                 logger.info(f"Starting fold {fold+1} for spatial scenario")
-                rmse, r2 = train(logger=logger, scenario=scenario, with_env=env_flag, fold=fold)
+                rmse, r2 = train(logger=logger, scenario=scenario, with_env=env_flag, fold=fold, use_temporal=args.use_temporal)
                 rmses.append(rmse)
                 r2s.append(r2)
             avg_rmse = np.mean(rmses)
