@@ -836,7 +836,7 @@ class ChamberAllDataset(Dataset):
         flag = torch.tensor(flag, dtype=torch.bool)
         
         x_normalized = (x_raw - self.mean_vals) / self.std_vals
-        x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
-        # x_features = x_normalized[:, 3:]
+        # x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
+        x_features = x_normalized[:, 3:]
         
         return x_features, pixel_embs, all_years_embs, flag, y_raw
