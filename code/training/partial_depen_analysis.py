@@ -5,12 +5,14 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 import seaborn as sns
 from dataset import ChamberAllDataset
-from alpha_earth import LSTM_AlphaEarth_v2
+from alpha_earth import LSTM_AlphaEarth_v2, Base_LSTM
 from config import Config
 
 config = Config()
-model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
-model.load_state_dict(torch.load('../model_save/lstm_alphaearth/chamber_temporal_obs.pth', weights_only=True))
+# model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
+# model.load_state_dict(torch.load('../model_save/lstm_alphaearth/chamber_temporal_obs.pth', weights_only=True))
+model = Base_LSTM(config).to(config.device)
+model.load_state_dict(torch.load('../model_save/alpha/chamber_temporal_base.pth', weights_only=True))
 model.eval()
 
 train_dataset = ChamberAllDataset(config, mode='train', task_type='temporal')
@@ -28,8 +30,6 @@ def generate_pdp_for_feature(model, test_dataset:ChamberAllDataset, test_dataloa
     device = config.device
     
     raw_dim_idx = feature_idx + 3
-    if feature_idx == 16: # soil moisture
-        raw_dim_idx += 2
     raw_feature_data = test_dataset.x_data[:, :, raw_dim_idx].numpy()
     
     min_val, max_val = np.percentile(raw_feature_data[~np.isnan(raw_feature_data)], [0, 100])
@@ -56,7 +56,7 @@ def generate_pdp_for_feature(model, test_dataset:ChamberAllDataset, test_dataloa
                 all_years_embs = all_years_embs.to(device)
                 flag = flag.to(device)
                 
-                _, pred = model(x_features_perturbed, pixel_embs, all_years_embs, flag)
+                _, pred = model(x_features_perturbed)
                 
                 batch_preds.append(pred.cpu().numpy().flatten())
                 
@@ -85,7 +85,7 @@ def plot_pdp(grid_values, mean_predictions, raw_data, feature_name):
 
 
 
-driver_names = ['clelev', 'clay', 'sand', 'silt','cltveg', 'phh2o', 'topsoil_bulk_density', 'vegetation_type_11', 'climatetype', 'SOC', 'ch4_concentration', 'ko2_concentration', 'precipitation', 'solar radiation', 'temperature', 'vapor_pressure', 'soil_moisture']
+driver_names = ['clelev', 'Clay', 'Sand', 'Silt','cltveg', 'Ph', 'Bd', 'vegetation_type_11', 'climatetype', 'SOC', 'ch4_concentration', 'ko2_concentration', 'precipitation', 'solar radiation', 'temperature', 'vapor_pressure', 'soil_moisture']
 
 for idx, name in enumerate(driver_names):
     grid_x, pred_y, raw_data = generate_pdp_for_feature(
