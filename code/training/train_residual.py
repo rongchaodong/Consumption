@@ -8,7 +8,7 @@ import math
 import logging
 from sklearn.metrics import mean_squared_error, r2_score
 from config import Config
-from dataset import ChamberAllDataset
+from dataset import ChamberAllDataset, TEMTemporalDataset
 from alpha_earth import Base_LSTM, LSTM_AlphaEarth_v2
 
 
@@ -41,7 +41,7 @@ residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=True).to(config.dev
 # total_params = sum(p.numel() for p in model.parameters())
 # print(f"Model {args.model} has: {total_params} parameters.")
 
-def train_base_model(epoches: int, train_dataloader: DataLoader, test_dataloader: DataLoader, fold: int = 0):
+def train_base_model(epoches: int, train_dataloader: DataLoader, test_dataloader: DataLoader = None, fold: int = 0):
     
     model = base_model
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -95,25 +95,25 @@ def train_base_model(epoches: int, train_dataloader: DataLoader, test_dataloader
         logger.info(f"base model saved at epoch {epoch} with training loss = {avg_train_loss:.6f}")
     
     # evaluate on training set to get base model performance
-    model.eval()
-    with torch.no_grad():
-        all_predictions = []
-        all_targets = []
-        for batch_X, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
-            batch_X = batch_X.to(config.device)
-            batch_y = batch_y.to(config.device).squeeze(-1)
+    # model.eval()
+    # with torch.no_grad():
+    #     all_predictions = []
+    #     all_targets = []
+    #     for batch_X, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
+    #         batch_X = batch_X.to(config.device)
+    #         batch_y = batch_y.to(config.device).squeeze(-1)
             
-            hidden_states, prediction = model(batch_X)
+    #         hidden_states, prediction = model(batch_X)
             
-            all_predictions.append(prediction.cpu().numpy().reshape(-1))
-            all_targets.append(batch_y.cpu().numpy().reshape(-1))
-        all_predictions = np.concatenate(all_predictions, axis=0)
-        all_targets = np.concatenate(all_targets, axis=0)
-        mask = ~np.isnan(all_targets)
-        rmse = np.sqrt(mean_squared_error(all_targets[mask], all_predictions[mask]))
-        r2 = r2_score(all_targets[mask], all_predictions[mask])
-        logger.info(f'Base Model Training Set Performance | RMSE: {rmse:.4f}, R2: {r2:.4f}')
-        print(f'Base Model Training Set Performance | RMSE: {rmse:.4f}, R2: {r2:.4f}')
+    #         all_predictions.append(prediction.cpu().numpy().reshape(-1))
+    #         all_targets.append(batch_y.cpu().numpy().reshape(-1))
+    #     all_predictions = np.concatenate(all_predictions, axis=0)
+    #     all_targets = np.concatenate(all_targets, axis=0)
+    #     mask = ~np.isnan(all_targets)
+    #     rmse = np.sqrt(mean_squared_error(all_targets[mask], all_predictions[mask]))
+    #     r2 = r2_score(all_targets[mask], all_predictions[mask])
+    #     logger.info(f'Base Model Training Set Performance | RMSE: {rmse:.4f}, R2: {r2:.4f}')
+    #     print(f'Base Model Training Set Performance | RMSE: {rmse:.4f}, R2: {r2:.4f}')
     return model
 
 
@@ -232,6 +232,10 @@ def evaluate_on_test(base_model_eval: nn.Module, residual_model_eval: nn.Module,
 def main():
     global base_model, residual_model
     if args.dataset == "chamber":
+
+        base_train_years = range(1979, 1999)
+        base_train_dataset = TEMTemporalDataset(config, base_train_years, train=True)
+        base_train_dataloader = DataLoader(base_train_dataset, batch_size=512, shuffle=True, num_workers=4, persistent_workers=True)
         if args.task == "temporal":
             train_dataset = ChamberAllDataset(config, mode='train')
             train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
@@ -244,7 +248,7 @@ def main():
             logger.info("=" * 50)
             logger.info("Starting Base Model Training")
             logger.info("=" * 50)
-            train_base_model(args.epoch, train_dataloader, test_dataloader)
+            train_base_model(args.epoch, base_train_dataloader)
             
             # Step 2: Train residual model with base model frozen
             logger.info("=" * 50)
