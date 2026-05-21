@@ -52,7 +52,7 @@ class LSTM_AlphaEarth_v2(nn.Module):
             self.norm = nn.LayerNorm(emb_dim)
         
         self.encoder = nn.Sequential(
-            nn.Linear(configs.hidden_size + emb_dim, hidden),
+            nn.Linear(configs.input_size + emb_dim, hidden),
             nn.GELU(),
             nn.Linear(hidden, hidden)
         )
@@ -108,7 +108,7 @@ class LSTM_AlphaEarth_v2(nn.Module):
         
         T = x_features.shape[1]
         emb_seq = emb.unsqueeze(1).expand(-1, T, -1)
-        x = torch.cat([hidden_states, emb_seq], dim=-1)
+        x = torch.cat([x_features, emb_seq], dim=-1)
         
         x = self.encoder(x)
         out, _ = self.lstm(x)
