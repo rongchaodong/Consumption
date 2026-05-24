@@ -113,9 +113,11 @@ def predict_all_stations(model, gen, train_gen, device,
         sample_time = time_vals[first_valid[0]]
         year, _ = time_feature_to_year_month(sample_time)
 
-        # TEM year range check, TODO: add 19-25 TEM data
-        if year < gen.year_start or year >= gen.year_end:
-            # If gen does not have TEM for this year, need to use the full gen
+        # TEM year range check
+        if year < gen.year_start:
+            # If gen does not have TEM for this year, need to use the closest gen
+            year = gen.year_start
+        if year >= gen.year_end:
             year = gen.year_end - 1
 
         eval_year_idx = year - gen.year_start

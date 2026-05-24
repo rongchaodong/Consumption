@@ -706,11 +706,11 @@ class PseudoTokenTNP(nn.Module):
             MHCALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
         ])
         
-        # an alternative is to use a transfomer decoder doing cross-attention with top-k (9) neighbors
-        self.output_head = MLP(d_model, 2 * d_y, hidden_dim=d_model, layers=2)
-        self.d_drivers = 19
+        # change MLP into Linear, due to negtive Y values
+        self.output_head = nn.Linear(d_model, 2 * d_y)
+        self.d_drivers = 17
         self.driver_head = MLP(d_model, 2 * self.d_drivers, hidden_dim=d_model, layers=2)
-        self.driver_to_methane_head = MLP(self.d_drivers, 2 * d_y, hidden_dim=d_model, layers=2)
+        self.driver_to_methane_head = nn.Linear(self.d_drivers, 2 * d_y)
         # soil = (4, 5, 6, 9, 21)
         if driver_aware_search:
             spatial_dims = (4, 5, 6, 9, 21)

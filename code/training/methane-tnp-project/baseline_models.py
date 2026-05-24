@@ -10,18 +10,18 @@ class LSTM(nn.Module):
         self.num_layers = num_layers
         self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_layers, batch_first=True)
 
-        self.head = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size * 4),
-            nn.GELU(),
-            nn.Linear(hidden_size * 4, output_size)
-        )
+        # self.head = nn.Sequential(
+        #     nn.Linear(hidden_size, hidden_size * 4),
+        #     nn.GELU(),
+        #     nn.Linear(hidden_size * 4, output_size)
+        # )
         self.fc = nn.Linear(hidden_size, output_size)
     
     def forward(self, x):
         out, _ = self.lstm(x)  
-        final_out = self.head(out)
-        # final_out = self.fc(out)  
-        return out, final_out.squeeze(-1)
+        # final_out = self.head(out)
+        final_out = self.fc(out)  
+        return final_out, final_out.squeeze(-1)
     
 
 class Transformer(nn.Module):
@@ -48,5 +48,5 @@ class Transformer(nn.Module):
         output = self.fc_out(transformer_out) 
         # print(output.shape) 
         
-        return transformer_out, output.squeeze(-1)
+        return output, output.squeeze(-1)
     

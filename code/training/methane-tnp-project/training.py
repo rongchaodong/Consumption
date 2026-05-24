@@ -24,11 +24,11 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     # Data
     samples_per_epoch = 128 if use_temporal else 1024
-    batch_size = 4  
+    batch_size = 2  
 
     # Model
     if with_env == 'with_vars':
-        d_x = 22           # (time, lat, lon) + 19 env vars
+        d_x = 20           # (time, lat, lon) + 17 env vars
     else:
         d_x = 3            # (time, lat, lon) shared
     d_y = 1
@@ -49,15 +49,15 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     # =============================================
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=samples_per_epoch, batch_size=4,
-            year_range=(1979, 2019),   # training: 1979-2019 data for TEM
+            samples_per_epoch=samples_per_epoch, batch_size=2,
+            year_range=(1979, 2026),   # training: 1979-2026 data for TEM
             tem_input_vars=slice(0, d_x),
             temporal_task='temporal_train',
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
-            year_range=(1979, 2019), 
+            samples_per_epoch=256, batch_size=2,
+            year_range=(1979, 2026), 
             tem_input_vars=slice(0, d_x),
             temporal_task='temporal_test',
             normalization_stats=normalization_stats,  # use training stats for test set
@@ -146,7 +146,6 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
     n_chamber = gen.n_chamber
 
     valid_sids_for_year = []
-    # TODO: I really need to add TEM data after 2019
     max_chamber_year = 2024
     
     while len(valid_sids_for_year) < 2:
@@ -163,10 +162,11 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
                     
     valid_sids_for_year = np.array(valid_sids_for_year)
 
+    if yi < gen.year_start:
+        yi = gen.year_start
     if yi >= gen.year_end:
-        tem_year_idx = (gen.year_end - 1) - gen.year_start
-    else:
-        tem_year_idx = yi - gen.year_start
+        yi = gen.year_end - 1
+    tem_year_idx = yi - gen.year_start
 
     pc = np.random.uniform(min_pc, max_pc)
 
@@ -243,7 +243,6 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device,
                        num_epochs: int, optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
     print("Starting training...")
     logger.info("Starting training...")
-    best_loss = float("inf")
 
     for epoch in range(1, num_epochs + 1):
         model.train()
@@ -337,13 +336,11 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device,
                 f"Batches: {epoch_batches}"
             )
 
-        # Save best
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
+    # save the last epoch model
+    torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
 
-    print(f"\nTraining complete. Best NLL: {best_loss:.4f}")
-    logger.info(f"Training complete. Best NLL: {best_loss:.4f}")
+    print(f"\nTraining complete. Last NLL: {avg_loss:.4f}")
+    logger.info(f"Training complete. Last NLL: {avg_loss:.4f}")
 
 
 def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
@@ -351,7 +348,6 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                          optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
     print("Starting training...")
     logger.info("Starting training...")
-    best_loss = float("inf")
     n_batches_per_epoch = samples_per_epoch // batch_size
 
     for epoch in range(1, num_epochs + 1):
@@ -447,11 +443,8 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
             f"Batches: {epoch_batches}"
         )
 
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))
-
-    return best_loss
+    # save the last epoch model
+    torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ class BaselineDataset(Dataset):
         return self.X[idx], self.Y[idx], self.valid[idx]
 
 
-def prepare_tem_data(tem_dir, year_range = (1979, 2019), input_vars=slice(0, 3)):
+def prepare_tem_data(tem_dir, year_range = (1979, 2026), input_vars=slice(0, 3)):
     """Load TEM data and flatten to (N_points, 12, V) format"""
     all_x = []
     all_y = []
@@ -141,8 +141,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     os.makedirs(save_dir, exist_ok=True)
 
     # Hyperparams
-    default_input_vars = slice(3, 22)  # Use all 19 driver vars by default
-    input_size = default_input_vars.stop - default_input_vars.start   # (time, lat, lon) + 19 vars
+    default_input_vars = slice(3, 20)  # Use all 17 driver vars by default
+    input_size = default_input_vars.stop - default_input_vars.start   # (time, lat, lon) + 17 vars
     hidden_size = 128
     num_layers = 3
     output_size = 1
@@ -238,7 +238,6 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
     logger.info("Phase 1: Pretraining on TEM data...")
 
-    best_tem_loss = float('inf')
     for epoch in range(1, tem_epochs + 1):
         model.train()
         epoch_loss = 0
@@ -259,13 +258,11 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
             n_batches += 1
 
         avg_loss = epoch_loss / max(n_batches, 1)
-        if avg_loss < best_tem_loss:
-            best_tem_loss = avg_loss
-            torch.save(model.state_dict(),
-                       os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt"))
 
         if epoch % 10 == 0 or epoch == 1:
             logger.info(f"  TEM Epoch {epoch}/{tem_epochs} | Loss: {avg_loss:.6f}")
+    # Save last epoch model
+    torch.save(model.state_dict(), os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt"))
 
     # Load best TEM checkpoint
     model.load_state_dict(torch.load(
@@ -286,7 +283,6 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
 
-    best_chamber_loss = float('inf')
     for epoch in range(1, chamber_epochs + 1):
         model.train()
         epoch_loss = 0
@@ -306,13 +302,11 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
             n_batches += 1
 
         avg_loss = epoch_loss / max(n_batches, 1)
-        if avg_loss < best_chamber_loss:
-            best_chamber_loss = avg_loss
-            torch.save(model.state_dict(),
-                       os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}.pt"))
 
         if epoch % 10 == 0 or epoch == 1:
             logger.info(f"  Chamber Epoch {epoch}/{chamber_epochs} | Loss: {avg_loss:.6f}")
+    # Save last epoch model
+    torch.save(model.state_dict(), os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}.pt"))
 
     # =============================================
     # 7. Evaluate on test set

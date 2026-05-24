@@ -67,7 +67,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         tem_input_vars: slice = slice(0, 3),  # first 3 vars: time, lat, lon
         temporal_task: str = 'temporal_train',  # 'temporal_train', 'temporal_test'
         # === Experiment split settings ===
-        year_range: tuple = (1979, 2019),       # TEM year range [start, end)
+        year_range: tuple = (1979, 2026),       # TEM year range [start, end)
         station_indices: np.ndarray = None,      # if provided, only use these station indices
         spatial_split: str = None,               # 'random_train', 'random_test', 'region_train', 'region_test'
         spatial_seed: int = 42,                  # seed for random spatial split
