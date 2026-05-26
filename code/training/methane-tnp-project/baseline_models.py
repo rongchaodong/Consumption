@@ -8,7 +8,7 @@ class LSTM(nn.Module):
         super(LSTM, self).__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
-        self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_layers, batch_first=True)
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=0.2)
 
         # self.head = nn.Sequential(
         #     nn.Linear(hidden_size, hidden_size * 4),
@@ -29,7 +29,7 @@ class Transformer(nn.Module):
         super(Transformer, self).__init__()
         self.embedding = nn.Linear(input_size, hidden_size)  
         self.transformer = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=hidden_size, nhead=4, batch_first=True), 
+            nn.TransformerEncoderLayer(d_model=hidden_size, nhead=4, batch_first=True, dropout=0.2), 
             num_layers=num_layers
         )
         self.fc_out = nn.Linear(hidden_size, output_size) 

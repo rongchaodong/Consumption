@@ -5,7 +5,7 @@ import os
 from dataset import MethaneTNPDataGenerator
 from PseudoTokenTNP import PseudoTokenTNP 
 import logging
-from utils import eval_temporal, time_feature_to_year_month
+from utils import eval_temporal, time_feature_to_year_month, draw_training_curves
 import numpy as np
 
 parser = argparse.ArgumentParser(description="training model")
@@ -23,7 +23,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     print(f"Using device: {device}")
 
     # Data
-    samples_per_epoch = 128 if use_temporal else 1024
+    samples_per_epoch = 128 if use_temporal else 512
     batch_size = 2  
 
     # Model
@@ -122,12 +122,14 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
 
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-5)
+
     scaler = torch.amp.GradScaler('cuda')
 
     if use_temporal:
-        train_with_temporal(model, train_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+        train_with_temporal(model, train_gen, test_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
     else:
-        spatial_train_only(train_gen, device, model, num_epochs, optimizer, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+        spatial_train_only(train_gen, test_gen, device, model, num_epochs, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
 
     print("Evaluating on test set...")
     logger.info("Evaluating on test set...")
@@ -187,7 +189,7 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
         n_valid_this_month = len(valid_sids_this_month)
 
         if n_valid_this_month < 2:
-            print(f"Warning: Year {yi} Month {month+1} has only {n_valid_this_month} valid stations. Using empty context/target.")
+            # print(f"Warning: Year {yi} Month {month+1} has only {n_valid_this_month} valid stations. Using empty context/target.")
             d_x_feat = gen.chamber_x.shape[-1]
             months_data.append({
                 'xc_grid': xc_grid, 'yc_grid': yc_grid,
@@ -239,10 +241,14 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
 
     return months_data
 
-def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device, model: PseudoTokenTNP, 
-                       num_epochs: int, optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
+def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPDataGenerator, device: torch.device, model: PseudoTokenTNP, 
+                       num_epochs: int, optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
     print("Starting training...")
     logger.info("Starting training...")
+
+    losses = []
+    r2s = []
+    rmses = []
 
     for epoch in range(1, num_epochs + 1):
         model.train()
@@ -316,6 +322,7 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device,
         avg_loss = epoch_loss / max(epoch_batches, 1)
         elapsed = time.time() - t0
 
+        scheduler.step()
         if epoch % log_interval == 0 or epoch == 1:
             print(
                 f"Epoch {epoch:4d}/{num_epochs} | "
@@ -335,6 +342,14 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device,
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
+    
+    # TARGET: find the best running epochs
+    #     rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=False)
+    #     losses.append(avg_loss)
+    #     r2s.append(r2)
+    #     rmses.append(rmse)
+    # draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=False)
+    # exit()
 
     # save the last epoch model
     torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
@@ -343,12 +358,16 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, device: torch.device,
     logger.info(f"Training complete. Last NLL: {avg_loss:.4f}")
 
 
-def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
+def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
                          samples_per_epoch: int, batch_size: int,
-                         optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
+                         optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
     print("Starting training...")
     logger.info("Starting training...")
     n_batches_per_epoch = samples_per_epoch // batch_size
+
+    losses = []
+    r2s = []
+    rmses = []
 
     for epoch in range(1, num_epochs + 1):
         model.train()
@@ -429,6 +448,7 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
         avg_loss = epoch_loss / max(epoch_batches, 1)
         elapsed = time.time() - t0
 
+        scheduler.step()
         if epoch % log_interval == 0 or epoch == 1:
             print(
                 f"Epoch {epoch:4d}/{num_epochs} | "
@@ -442,6 +462,14 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
             f"Time: {elapsed:.1f}s | "
             f"Batches: {epoch_batches}"
         )
+    
+    # TARGET: find the best running epochs 
+    #     rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=True)
+    #     losses.append(avg_loss)
+    #     r2s.append(r2)
+    #     rmses.append(rmse)
+    # draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=True)
+    # exit()
 
     # save the last epoch model
     torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))

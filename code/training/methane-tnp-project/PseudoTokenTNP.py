@@ -8,7 +8,7 @@ import math
 import torch.distributions as td
 
 class MLP(nn.Module):
-    def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2):
+    def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2, dropout: float = 0.0):
         super().__init__()
         net = []
         for i in range(layers):
@@ -17,6 +17,8 @@ class MLP(nn.Module):
             net.append(nn.Linear(d_in, d_out))
             if i < layers - 1:
                 net.append(nn.ReLU())
+                if dropout > 0:
+                    net.append(nn.Dropout(dropout))
         self.net = nn.Sequential(*net)
 
     def forward(self, x):
@@ -34,11 +36,14 @@ class MHCALayer(nn.Module):
         self.norm_q = nn.LayerNorm(d_model)
         self.norm_kv = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
+        self.attn_dropout = nn.Dropout(dropout)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_model * 4),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(d_model * 4, d_model),
         )
+        self.ffn_dropout = nn.Dropout(dropout)
 
     def forward(
         self,
@@ -57,8 +62,8 @@ class MHCALayer(nn.Module):
             q_norm, kv_norm, kv_norm,
             key_padding_mask=key_padding_mask,
         )
-        query = query + attn_out
-        query = query + self.ffn(self.norm2(query))
+        query = query + self.attn_dropout(attn_out)
+        query = query + self.ffn_dropout(self.ffn(self.norm2(query)))
         return query
 
 
@@ -73,17 +78,20 @@ class MHSALayer(nn.Module):
         )
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
+        self.attn_dropout = nn.Dropout(dropout)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_model * 4),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(d_model * 4, d_model),
         )
+        self.ffn_dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_norm = self.norm1(x)
         attn_out, _ = self.mhsa(x_norm, x_norm, x_norm)
-        x = x + attn_out
-        x = x + self.ffn(self.norm2(x))
+        x = x + self.attn_dropout(attn_out)
+        x = x + self.ffn_dropout(self.ffn(self.norm2(x)))
         return x
 
 class MHCAGridDecoder(nn.Module):
@@ -571,7 +579,7 @@ def mhca_to_grid(
     return z_grid
 
 class PseudoTokenGridEncoder(nn.Module):
-    def __init__(self, d_model=128, num_heads=8, num_layers=3, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None):
+    def __init__(self, d_model=128, num_heads=8, num_layers=3, coarsen_fn: Callable = coarsen_grid, grid_shape: Optional[Tuple[int, ...]] = None, dropout: float = 0.0):
         super().__init__()
 
         if grid_shape is None:
@@ -586,7 +594,7 @@ class PseudoTokenGridEncoder(nn.Module):
         self.coarsen_fn = coarsen_fn
 
         self.transformer_encoder = nn.ModuleList([
-            MHCALayer(d_model, num_heads) for _ in range(num_layers)
+            MHCALayer(d_model, num_heads, dropout=dropout) for _ in range(num_layers)
         ])
 
     def forward(
@@ -679,37 +687,39 @@ class TemporalGridGRU(nn.Module):
         return z_out, h_new
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False, use_driver_consistency=False, use_temporal=False):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
+        self.use_spatiotemporal_embedding = use_spatiotemporal_embedding
+        self.x_encoder_dropout = nn.Dropout(dropout)
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
             self.x_encoder = SpatioTemporalEmbedding(d_model=d_model)
         else:
-            self.x_encoder = MLP(d_x, d_model)
-        self.y_encoder = MLP(d_y + 1, d_model)
-        self.xy_encoder = MLP(2 * d_model, d_model)
+            self.x_encoder = MLP(d_x, d_model, dropout=dropout)
+        self.y_encoder = MLP(d_y + 1, d_model, dropout=dropout)
+        self.xy_encoder = MLP(2 * d_model, d_model, dropout=dropout)
         # TODO:define gridded y's dim
         grid_dim_y = d_y
-        self.y_grid_encoder = MLP(grid_dim_y, d_model)
-        self.xy_grid_encoder = MLP(2 * d_model, d_model)
+        self.y_grid_encoder = MLP(grid_dim_y, d_model, dropout=dropout)
+        self.xy_grid_encoder = MLP(2 * d_model, d_model, dropout=dropout)
 
-        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64),)
+        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64), dropout=dropout)
         
         self.MHSA_encoder = nn.ModuleList([
-            MHSALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
+            MHSALayer(d_model, n_heads = 8, dropout=dropout) for _ in range(3) # num_layers = 3
         ])
 
         self.mhca_layers = nn.ModuleList([
-            MHCALayer(d_model, n_heads = 8) for _ in range(3) # num_layers = 3
+            MHCALayer(d_model, n_heads = 8, dropout=dropout) for _ in range(3) # num_layers = 3
         ])
         
         # change MLP into Linear, due to negtive Y values
         self.output_head = nn.Linear(d_model, 2 * d_y)
         self.d_drivers = 17
-        self.driver_head = MLP(d_model, 2 * self.d_drivers, hidden_dim=d_model, layers=2)
+        self.driver_head = MLP(d_model, 2 * self.d_drivers, hidden_dim=d_model, layers=2, dropout=dropout)
         self.driver_to_methane_head = nn.Linear(self.d_drivers, 2 * d_y)
         # soil = (4, 5, 6, 9, 21)
         if driver_aware_search:
@@ -729,6 +739,8 @@ class PseudoTokenTNP(nn.Module):
         # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
         x = torch.cat((xc_off, xt), dim=1)
         x_encoded = self.x_encoder(x)
+        if self.use_spatiotemporal_embedding:
+            x_encoded = self.x_encoder_dropout(x_encoded)
         xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
 
         y = torch.cat((yc_off, yt), dim=1)
@@ -736,6 +748,8 @@ class PseudoTokenTNP(nn.Module):
         yc_encoded, yt_encoded = y_encoded.split((yc_off.shape[1], yt.shape[1]), dim=1)
 
         xc_grid_encoded = self.x_encoder(xc_grid)
+        if self.use_spatiotemporal_embedding:
+            xc_grid_encoded = self.x_encoder_dropout(xc_grid_encoded)
         yc_grid_encoded = self.y_grid_encoder(yc_grid)
 
         zc = torch.cat((xc_encoded, yc_encoded), dim=-1)
@@ -782,6 +796,8 @@ class PseudoTokenTNP(nn.Module):
         # exit()
         x = torch.cat((xc_off, xt), dim=1)
         x_encoded = self.x_encoder(x)
+        if self.use_spatiotemporal_embedding:
+            x_encoded = self.x_encoder_dropout(x_encoded)
         xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
 
         y = torch.cat((yc_off, yt), dim=1)
@@ -789,6 +805,8 @@ class PseudoTokenTNP(nn.Module):
         yc_encoded, yt_encoded = y_encoded.split((yc_off.shape[1], yt.shape[1]), dim=1)
 
         xc_grid_encoded = self.x_encoder(xc_grid)
+        if self.use_spatiotemporal_embedding:
+            xc_grid_encoded = self.x_encoder_dropout(xc_grid_encoded)
         yc_grid_encoded = self.y_grid_encoder(yc_grid)
 
         # 1.2 concat them together and encode using xy_encoder to mix x and y 

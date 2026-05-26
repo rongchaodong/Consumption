@@ -235,6 +235,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=tem_epochs, eta_min=1e-5)
 
     logger.info("Phase 1: Pretraining on TEM data...")
 
@@ -258,7 +259,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
             n_batches += 1
 
         avg_loss = epoch_loss / max(n_batches, 1)
-
+        
+        scheduler.step()
         if epoch % 10 == 0 or epoch == 1:
             logger.info(f"  TEM Epoch {epoch}/{tem_epochs} | Loss: {avg_loss:.6f}")
     # Save last epoch model
@@ -282,6 +284,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
                               shuffle=True, num_workers=0, drop_last=False)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=chamber_epochs, eta_min=1e-5)
 
     for epoch in range(1, chamber_epochs + 1):
         model.train()
@@ -303,6 +306,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
         avg_loss = epoch_loss / max(n_batches, 1)
 
+        scheduler.step()
         if epoch % 10 == 0 or epoch == 1:
             logger.info(f"  Chamber Epoch {epoch}/{chamber_epochs} | Loss: {avg_loss:.6f}")
     # Save last epoch model

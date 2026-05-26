@@ -256,3 +256,34 @@ def eval_temporal(model, test_generator, train_generator, device, logger=None, p
                 plot_station(res, save_dir)
 
     return rmse, r2
+
+
+def draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=True):
+    if save_dir is None:
+        save_dir = "./figures/default_figures"
+    os.makedirs(save_dir, exist_ok=True)
+    plt.figure(figsize=(12, 12))
+    plt.subplot(3, 1, 1)
+    plt.plot(losses, marker='o')
+    plt.title('Training Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+
+    plt.subplot(3, 1, 2)
+    plt.plot(r2s, marker='o')
+    plt.title('Validation R²')
+    plt.xlabel('Epoch')
+    plt.ylabel('R²')
+
+    plt.subplot(3, 1, 3)
+    plt.plot(rmses, marker='o')
+    plt.title('Validation RMSE')
+    plt.xlabel('Epoch')
+    plt.ylabel('RMSE')
+
+    temporal_str = "temporal" if use_temporal else "spatial_only"
+    fname = f"training_curves_{scenario}_{with_env}_{temporal_str}.pdf"
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, fname.replace(" ", "_")), bbox_inches='tight')
+    plt.close()
+    logger.info(f"Saved training curves to {fname}")
