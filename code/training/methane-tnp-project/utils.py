@@ -95,6 +95,74 @@ def predict_all_stations(model, gen, train_gen, device,
     all_true = []
     skipped = 0
 
+    tem_cache = {}
+    context_cache = {}
+    target_cache = {}
+
+    def get_tem_cache(year_idx, month):
+        key = (year_idx, month)
+        if key not in tem_cache:
+            if hasattr(gen, "tem_x_normed") and hasattr(gen, "tem_y_normed"):
+                xc_grid = gen.tem_x_normed[year_idx, :, :, month, :]
+                yc_grid = gen.tem_y_normed[year_idx, :, :, month].unsqueeze(-1)
+            else:
+                tem_x_slice = gen.tem_x[year_idx, :, :, month, :]
+                tem_y_slice = gen.tem_y[year_idx, :, :, month]
+                xc_grid = gen._norm_tem_x(tem_x_slice)
+                yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1)
+            tem_cache[key] = (xc_grid, yc_grid)
+        return tem_cache[key]
+
+    def get_target_cache(month):
+        if month not in target_cache:
+            if hasattr(gen, "chamber_x_normed") and hasattr(gen, "chamber_y_normed") and hasattr(gen, "chamber_valid"):
+                tx = gen.chamber_x_normed[:, month, :]
+                ty = gen.chamber_y_normed[:, month]
+                valid_mask = gen.chamber_valid[:, month]
+            else:
+                target_chamber_x_month = gen.chamber_x[:, month, :]
+                target_chamber_y_month = gen.chamber_y[:, month]
+                valid_mask = (~np.isnan(target_chamber_x_month).any(axis=1)) & (~np.isnan(target_chamber_y_month))
+                chamber_x_month = np.nan_to_num(target_chamber_x_month, nan=0.0)
+                chamber_y_month = np.nan_to_num(target_chamber_y_month, nan=0.0)
+                tx = gen._norm_chamber_x(chamber_x_month)
+                ty = gen._norm_chamber_y(chamber_y_month)
+                valid_mask = torch.as_tensor(valid_mask, dtype=torch.bool)
+            target_cache[month] = (tx, ty, valid_mask)
+        return target_cache[month]
+
+    def get_context_cache(year, month):
+        key = (year, month) if use_temporal else month
+        if key not in context_cache:
+            if hasattr(train_gen, "chamber_x_normed") and hasattr(train_gen, "chamber_y_normed") and hasattr(train_gen, "chamber_valid"):
+                cx = train_gen.chamber_x_normed[:, month, :]
+                cy = train_gen.chamber_y_normed[:, month]
+                valid_mask = train_gen.chamber_valid[:, month]
+            else:
+                context_chamber_x_month = train_gen.chamber_x[:, month, :]
+                context_chamber_y_month = train_gen.chamber_y[:, month]
+                valid_mask = (~np.isnan(context_chamber_x_month).any(axis=1)) & (~np.isnan(context_chamber_y_month))
+                chamber_x_month = np.nan_to_num(context_chamber_x_month, nan=0.0)
+                chamber_y_month = np.nan_to_num(context_chamber_y_month, nan=0.0)
+                cx = train_gen._norm_chamber_x(chamber_x_month)
+                cy = train_gen._norm_chamber_y(chamber_y_month)
+                valid_mask = torch.as_tensor(valid_mask, dtype=torch.bool)
+
+            if use_temporal:
+                target_time_val = (year - 1950) * 12 + month + 1
+                year_mask = torch.as_tensor(
+                    train_gen.chamber_x[:, month, 0] == target_time_val,
+                    dtype=torch.bool,
+                )
+                context_mask = year_mask & valid_mask
+            else:
+                context_mask = valid_mask
+
+            xc_off = cx[context_mask].unsqueeze(0)
+            yc_off = cy[context_mask].unsqueeze(-1).unsqueeze(0)
+            context_cache[key] = (xc_off, yc_off)
+        return context_cache[key]
+
     # Determine which stations to iterate over as targets
     if target_station_ids is not None:
         eval_sids = target_station_ids
@@ -132,48 +200,20 @@ def predict_all_stations(model, gen, train_gen, device,
 
         for month in range(12):
             # --- TEM grid context ---
-            tem_x_slice = gen.tem_x[eval_year_idx, :, :, month, :]
-            tem_y_slice = gen.tem_y[eval_year_idx, :, :, month]
-
-            xc_grid = gen._norm_tem_x(tem_x_slice).unsqueeze(0).to(device)
-            yc_grid = gen._norm_tem_y(tem_y_slice).unsqueeze(-1).unsqueeze(0).to(device)
+            xc_grid_cpu, yc_grid_cpu = get_tem_cache(eval_year_idx, month)
+            xc_grid = xc_grid_cpu.unsqueeze(0).to(device)
+            yc_grid = yc_grid_cpu.unsqueeze(0).to(device)
 
             # --- Context Chamber data for this month ---
-            if use_temporal:
-                target_time_val = (year - 1950) * 12 + month + 1
-                current_year_mask = train_gen.chamber_x[:, month, 0] == target_time_val
-                context_chamber_x_month = train_gen.chamber_x[current_year_mask, month, :]
-                context_chamber_y_month = train_gen.chamber_y[current_year_mask, month]
-            else:
-                context_chamber_x_month = train_gen.chamber_x[:, month, :]
-                context_chamber_y_month = train_gen.chamber_y[:, month]
-            context_valid_mask = (~np.isnan(context_chamber_x_month).any(axis=1)) & \
-                        (~np.isnan(context_chamber_y_month))
+            xc_off_cpu, yc_off_cpu = get_context_cache(year, month)
+            xc_off = xc_off_cpu.to(device)
+            yc_off = yc_off_cpu.to(device)
 
-            chamber_x_month = np.nan_to_num(context_chamber_x_month, nan=0.0)
-            chamber_y_month = np.nan_to_num(context_chamber_y_month, nan=0.0)
+            tx_all, ty_all, target_valid_mask = get_target_cache(month)
 
-            cx = gen._norm_chamber_x(chamber_x_month)
-            cy = gen._norm_chamber_y(chamber_y_month)
-
-            target_chamber_x_month = gen.chamber_x[:, month, :]
-            target_chamber_y_month = gen.chamber_y[:, month]
-            target_valid_mask = ~np.isnan(target_chamber_x_month).any(axis=1) & \
-                                ~np.isnan(target_chamber_y_month)
-            
-            chamber_x_month = np.nan_to_num(target_chamber_x_month, nan=0.0)
-            chamber_y_month = np.nan_to_num(target_chamber_y_month, nan=0.0)
-
-            tx = gen._norm_chamber_x(chamber_x_month)
-            ty = gen._norm_chamber_y(chamber_y_month)
-
-
-            xc_off = cx[context_valid_mask].unsqueeze(0).to(device)
-            yc_off = cy[context_valid_mask].unsqueeze(-1).unsqueeze(0).to(device)
-
-            xt = tx[sid:sid + 1].unsqueeze(0).to(device)
-            yt_true_norm = ty[sid].item()
-            is_valid = target_valid_mask[sid]
+            xt = tx_all[sid:sid + 1].unsqueeze(0).to(device)
+            yt_true_norm = ty_all[sid].item()
+            is_valid = bool(target_valid_mask[sid].item())
 
             with torch.no_grad():
                 if use_temporal:

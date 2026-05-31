@@ -13,6 +13,9 @@ parser.add_argument("--task", type=str, help="temporal, spatial_random, or spati
 parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, transformer")
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
 parser.add_argument("--use_temporal", action="store_true", help="Enable temporal GRU in TNP")
+parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
+parser.add_argument("--driver", action="store_true", help="Whether to include driver consistency loss in TNP")
+parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
 args = parser.parse_args()
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
@@ -23,7 +26,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     print(f"Using device: {device}")
 
     # Data
-    samples_per_epoch = 128 if use_temporal else 512
+    samples_per_epoch = 128 if use_temporal else 256
     batch_size = 2  
 
     # Model
@@ -36,7 +39,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     coarse_grid_shape = (32, 64)
 
     # Training
-    num_epochs = 200
+    num_epochs = 100
     lr = 5e-4
     grad_clip = 0.5
     log_interval = 10
@@ -114,6 +117,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         d_model=d_model,
         use_driver_consistency=False,  # Set to True to enable driver consistency loss
         use_temporal=use_temporal,
+        driver_aware_search=args.driver,
+        top_k=args.topk,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -344,12 +349,14 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
             )
     
     # TARGET: find the best running epochs
-    #     rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=False)
-    #     losses.append(avg_loss)
-    #     r2s.append(r2)
-    #     rmses.append(rmse)
-    # draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=False)
-    # exit()
+        if args.test:
+            rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=False)
+            losses.append(avg_loss)
+            r2s.append(r2)
+            rmses.append(rmse)
+    if args.test:
+        draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=False)
+        exit()
 
     # save the last epoch model
     torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
@@ -464,12 +471,14 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
         )
     
     # TARGET: find the best running epochs 
-    #     rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=True)
-    #     losses.append(avg_loss)
-    #     r2s.append(r2)
-    #     rmses.append(rmse)
-    # draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=True)
-    # exit()
+        if args.test:
+            rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=True)
+            losses.append(avg_loss)
+            r2s.append(r2)
+            rmses.append(rmse)
+    if args.test:
+        draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=True)
+        exit()
 
     # save the last epoch model
     torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))

@@ -6,6 +6,7 @@ import einops
 import itertools
 import math
 import torch.distributions as td
+import torch.nn.functional as F
 
 class MLP(nn.Module):
     def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2, dropout: float = 0.0):
@@ -67,15 +68,77 @@ class MHCALayer(nn.Module):
         return query
 
 
+class TopKMultiHeadAttention(nn.Module):
+    """
+    Custom Multi-Head Self-Attention with dynamic Top-K masking.
+    Restricts attention to the most relevant K tokens to prevent weight dilution.
+    """
+    def __init__(self, d_model: int, n_heads: int, k: int, dropout: float = 0.0):
+        super().__init__()
+        assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
+        
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.k = k
+        self.d_k = d_model // n_heads
+        
+        # Linear projections for Query, Key, and Value
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        # q, k, v shape: [Batch_size, Seq_len, d_model]
+        B, L, _ = q.shape
+        
+        # 1. Project and reshape into [Batch_size, n_heads, Seq_len, d_k]
+        q_states = self.q_proj(q).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
+        k_states = self.k_proj(k).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
+        v_states = self.v_proj(v).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
+
+        # 2. Compute scaled dot-product attention scores
+        # scores shape: [Batch_size, n_heads, Seq_len, Seq_len]
+        scores = torch.matmul(q_states, k_states.transpose(-2, -1)) / math.sqrt(self.d_k)
+
+        # 3. Apply Top-K masking to isolate critical spatial/temporal dependencies
+        if self.k < L:
+            # Retrieve the top-k values along the last dimension (key sequence length)
+            topk_values, _ = torch.topk(scores, self.k, dim=-1)
+            
+            # Isolate the k-th largest value to serve as the dynamic threshold
+            kth_value = topk_values[..., -1:]
+            
+            # Mask out scores that fall below the threshold
+            mask = scores < kth_value
+            scores = scores.masked_fill(mask, float('-inf'))
+
+        # 4. Apply softmax and dropout
+        attn_weights = F.softmax(scores, dim=-1)
+        attn_weights = self.dropout(attn_weights)
+        
+        # 5. Compute the weighted sum of values
+        # context shape: [Batch_size, n_heads, Seq_len, d_k]
+        context = torch.matmul(attn_weights, v_states)
+        
+        # 6. Recombine heads and project to original dimension
+        context = context.transpose(1, 2).contiguous().view(B, L, self.d_model)
+        output = self.out_proj(context)
+        
+        return output, attn_weights
+
 class MHSALayer(nn.Module):
     """Multi-Head Self-Attention block."""
 
-    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.0):
+    def __init__(self, d_model: int, n_heads: int = 8, top_k: int = 100, dropout: float = 0.0):
         super().__init__()
-        self.mhsa = nn.MultiheadAttention(
-            embed_dim=d_model, num_heads=n_heads,
-            dropout=dropout, batch_first=True,
-        )
+        # self.mhsa = nn.MultiheadAttention(
+        #     embed_dim=d_model, num_heads=n_heads,
+        #     dropout=dropout, batch_first=True,
+        # )
+        self.mhsa = TopKMultiHeadAttention(d_model=d_model, n_heads=n_heads, k=top_k, dropout=dropout)
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
         self.attn_dropout = nn.Dropout(dropout)
@@ -687,7 +750,7 @@ class TemporalGridGRU(nn.Module):
         return z_out, h_new
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 100,driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -709,7 +772,7 @@ class PseudoTokenTNP(nn.Module):
         self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64), dropout=dropout)
         
         self.MHSA_encoder = nn.ModuleList([
-            MHSALayer(d_model, n_heads = 8, dropout=dropout) for _ in range(3) # num_layers = 3
+            MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
         ])
 
         self.mhca_layers = nn.ModuleList([
@@ -721,12 +784,16 @@ class PseudoTokenTNP(nn.Module):
         self.d_drivers = 17
         self.driver_head = MLP(d_model, 2 * self.d_drivers, hidden_dim=d_model, layers=2, dropout=dropout)
         self.driver_to_methane_head = nn.Linear(self.d_drivers, 2 * d_y)
-        # soil = (4, 5, 6, 9, 21)
+        # soil/dynamic related features = (4, 5, 6, 8, 9, 12, 15, 17, 19) 'Clay', 'Sand', 'Silt', 'Ph', 'Bd', 'SOC', 'PREC', 'TAIR', 'SM'
+        # testing: 'sand', 'PREC', 'TAIR', bad results
+        # testing: sand and SM: no good
+        # tesging: vegetation type, tair, sm: no good
         if driver_aware_search:
-            spatial_dims = (4, 5, 6, 9, 21)
+            spatial_dims = (10, 17, 19) 
+            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, spatial_dims=spatial_dims, driver_aware_search=driver_aware_search)
         else:
-            spatial_dims = (1, 2)  # lat, lon
-        self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, roll_dims=(-1,), driver_aware_search=driver_aware_search)
+            # spatial_dims = (1, 2)  # lat, lon
+            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, roll_dims=(-1,))
 
         self.likehood = HeteroscedasticNormalLikelihood()
         

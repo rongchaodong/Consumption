@@ -146,8 +146,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     hidden_size = 128
     num_layers = 3
     output_size = 1
-    tem_epochs = 100
-    chamber_epochs = 100
+    tem_epochs = 50
+    chamber_epochs = 50
     lr = 1e-3
     batch_size = 256
 
