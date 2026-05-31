@@ -19,7 +19,7 @@ config = Config()
 criterion = nn.MSELoss()
 
 parser = argparse.ArgumentParser(description="training base model for methane dataset")
-parser.add_argument("--epoch", type=int, default=100, help="Training epoches")
+parser.add_argument("--epoch", type=int, default=50, help="Training epoches")
 parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 parser.add_argument("--dataset", type=str, default="TEM", help="Dataset selection: TEM or MeMo")
 parser.add_argument("--task", type=str, default="temporal", help="Task selection for chamber dataset: temporal or spatial")
@@ -41,7 +41,7 @@ logging.basicConfig(
 logger = logging.getLogger()
 
 base_model = Base_LSTM(config).to(config.device)
-residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=True).to(config.device)
+residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
 
 
 # total_params = sum(p.numel() for p in model.parameters())
@@ -188,9 +188,9 @@ def train_base_model(epoches: int, train_dataloader: DataLoader, test_dataloader
 def train_residual_model(epoches: int, train_dataloader: DataLoader, test_dataloader: DataLoader = None, fold: int = 0):
     
     # Freeze base model
-    base_model.eval()
-    for param in base_model.parameters():
-        param.requires_grad = False
+    # base_model.eval()
+    # for param in base_model.parameters():
+    #     param.requires_grad = False
     
     model = residual_model
     # combined_parameters = list(base_model.parameters()) + list(residual_model.parameters())
@@ -214,15 +214,15 @@ def train_residual_model(epoches: int, train_dataloader: DataLoader, test_datalo
                 continue
             
             # Step 1: Get base model predictions (no gradient flow)
-            with torch.no_grad():
-                base_hidden, base_pred = base_model(batch_X)
+            # with torch.no_grad():
+            #     base_hidden, base_pred = base_model(batch_X)
             # base_hidden, base_pred = base_model(batch_X)
             
             # Step 2: Calculate residual target (true value - base prediction)
-            residual_target = batch_y - base_pred
+            residual_target = batch_y
             
             # Step 4: Get residual model predictions
-            _, residual_pred = model(batch_X, base_hidden, pixel_emb, all_years_embs, flag)
+            _, residual_pred = model(batch_X, pixel_emb, all_years_embs, flag)
             
             # Calculate loss on residual prediction vs residual target
             mask = ~torch.isnan(residual_target)
@@ -278,21 +278,21 @@ def evaluate_on_test(base_model_eval: nn.Module, residual_model_eval: nn.Module,
             batch_y = batch_y.to(config.device).squeeze(-1)
             
             # Get base model predictions and hidden states
-            base_hidden, base_pred = base_model_eval(batch_X)
+            # base_hidden, base_pred = base_model_eval(batch_X)
             
             # Get residual model predictions using concatenated features
-            _, residual_pred = residual_model_eval(batch_X, base_hidden, pixel_emb, all_years_embs, flag)
+            _, residual_pred = residual_model_eval(batch_X, pixel_emb, all_years_embs, flag)
             
-            all_base_predictions.append(base_pred.cpu().numpy().reshape(-1))
+            # all_base_predictions.append(base_pred.cpu().numpy().reshape(-1))
             all_residual_predictions.append(residual_pred.cpu().numpy().reshape(-1))
             all_targets.append(batch_y.cpu().numpy().reshape(-1))
     
-    all_base_predictions = np.concatenate(all_base_predictions, axis=0)
+    # all_base_predictions = np.concatenate(all_base_predictions, axis=0)
     all_residual_predictions = np.concatenate(all_residual_predictions, axis=0)
     all_targets = np.concatenate(all_targets, axis=0)
     
     # Combine predictions
-    final_predictions = all_base_predictions + all_residual_predictions
+    final_predictions = all_residual_predictions
     
     mask = ~np.isnan(all_targets)
     rmse = np.sqrt(mean_squared_error(all_targets[mask], final_predictions[mask]))
@@ -342,9 +342,9 @@ def main():
         exit(0)
     if args.dataset == "chamber":
 
-        base_train_years = range(1979, 2019)
-        base_train_dataset = TEMTemporalDataset(config, base_train_years, train=True)
-        base_train_dataloader = DataLoader(base_train_dataset, batch_size=512, shuffle=True, num_workers=4, persistent_workers=True)
+        # base_train_years = range(1979, 2026)
+        # base_train_dataset = TEMTemporalDataset(config, base_train_years, train=True)
+        # base_train_dataloader = DataLoader(base_train_dataset, batch_size=512, shuffle=True, num_workers=4, persistent_workers=True)
         # base_test_years = range(1999, 2019)
         # base_test_dataset = TEMTemporalDataset(config, base_test_years, train=False)
         # base_test_dataset.mean_vals = base_train_dataset.mean_vals
@@ -359,10 +359,10 @@ def main():
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
             
             # Step 1: Train base model
-            logger.info("=" * 50)
-            logger.info("Starting Base Model Training")
-            logger.info("=" * 50)
-            train_base_model(args.epoch, base_train_dataloader)
+            # logger.info("=" * 50)
+            # logger.info("Starting Base Model Training")
+            # logger.info("=" * 50)
+            # train_base_model(args.epoch, base_train_dataloader)
             
             # Step 2: Train residual model with base model frozen
             logger.info("=" * 50)
@@ -385,7 +385,7 @@ def main():
                 
                 # Reinitialize models for each fold to ensure independence
                 base_model = Base_LSTM(config).to(config.device)
-                residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=True).to(config.device)
+                residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
                 
                 train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', random_seed=seed, fold=fold)
                 test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', random_seed=seed, fold=fold)
@@ -394,10 +394,10 @@ def main():
                 test_dataset.mean_vals = train_dataset.mean_vals
                 test_dataset.std_vals = train_dataset.std_vals
                 
-                logger.info("=" * 50)
-                logger.info(f"Fold {fold+1}: Starting Base Model Training")
-                logger.info("=" * 50)
-                train_base_model(args.epoch, base_train_dataloader, fold=fold+1)
+                # logger.info("=" * 50)
+                # logger.info(f"Fold {fold+1}: Starting Base Model Training")
+                # logger.info("=" * 50)
+                # train_base_model(args.epoch, base_train_dataloader, fold=fold+1)
                 
                 logger.info("=" * 50)
                 logger.info(f"Fold {fold+1}: Starting Residual Model Training")

@@ -3,11 +3,12 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.utils.data import DataLoader
-from alpha_earth import LSTM_AlphaEarth_v2
+from alpha_earth import LSTM_AlphaEarth_v2, Base_LSTM
 from model import LSTM, Transformer, iTransformer, Pyraformer, TSMixer, TimeMixer, PatchTST, P_sLSTM, DUET
 from dataset import ChamberInterpolationDataset, FluxnetBaselineDataset, FluxnetHierarchicalDataset, ChamberBaselineDataset, ChamberHierarchicalDataset, ChamberAllDataset
 from learnable_hierarchical import LearnableHierarchicalWrapper
 import geopandas as gpd
+from matplotlib.colors import SymLogNorm
 
 import argparse
 import math 
@@ -15,6 +16,11 @@ from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.exceptions import UndefinedMetricWarning
 import warnings
 warnings.filterwarnings("ignore", category=UndefinedMetricWarning)
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from collections import defaultdict
+import pandas as pd
 
 parser = argparse.ArgumentParser(description="draw prediction for models")
 parser.add_argument("--simulated", action="store_true", help="training simulated data or observed data")
@@ -266,8 +272,8 @@ def draw_all_chamber_plots(model_keys: list):
                 dataset=test_dataset).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
         elif model_key == "LSTM":
-            path = f'../model_save/lstm/{args.dataset}_base_obs.pth'
-            model = LSTM(config).to(config.device)
+            path = f'../model_save/lstm/chamber_temporal_baseline.pth'
+            model = Base_LSTM(config).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
             test_dataset = ChamberAllDataset(config, mode='test')
             test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
@@ -282,8 +288,8 @@ def draw_all_chamber_plots(model_keys: list):
             train_dataset = ChamberAllDataset(config, mode='train')
             train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
         elif model_key == "lstm_alphaearth":
-            path = f'../model_save/lstm_alphaearth/{args.dataset}_base_obs_1.pth'
-            model = LSTM_AlphaEarth_v2(config).to(config.device)
+            path = f'../model_save/alpha/chamber_temporal_residual.pth'
+            model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
             test_dataset = ChamberAllDataset(config, mode='test')
             test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
@@ -321,7 +327,7 @@ def draw_all_chamber_plots(model_keys: list):
                 for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
                     batch_x = batch_x.to(config.device)
                     pixel_emb = pixel_emb.to(config.device)
-                    _, prediction = model(batch_x, pixel_emb)
+                    _, prediction = model(batch_x)
                     predictions_list.append(prediction.cpu().numpy().reshape(-1))
             else:
                 for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
@@ -395,154 +401,171 @@ def draw_all_chamber_plots(model_keys: list):
         
         plt.close()
 
-
-
-def draw_summary_and_map():
-    path = f'../model_save/lstm/inter_chamber.pth'
-    model = LSTM(config).to(config.device)
-    # model.load_state_dict(torch.load(path, weights_only=True))
+def draw_spatial_map(model_str):
+    if model_str == 'lstm':
+        model = Base_LSTM(config).to(config.device)
+    elif model_str == 'lstm_alphaearth':
+        model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
     
-    test_dataset = ChamberInterpolationDataset(config, mode='test')
-    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
-    
-    train_dataset = ChamberInterpolationDataset(config, mode='train')
-    train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
-    
-    test_dataset.mean_vals = train_dataset.mean_vals
-    test_dataset.std_vals = train_dataset.std_vals
+    fold = 0
+    all_predictions = {}
+    site_trues = defaultdict(list)
+    site_preds = defaultdict(list)
 
-    pred_vs_true_data = {'true': [], 'pred': [], 'type': []}
-    
+    for i in range(5):
+        fold = fold + 1
+        if model_str == 'lstm':
+            path = f'../model_save/lstm/chamber_spatial_baseline_fold{fold}.pth'
+        elif model_str == 'lstm_alphaearth':
+            path = f'../model_save/alpha/chamber_spatial_residual_fold{fold}.pth'
+        model.load_state_dict(torch.load(path, weights_only=True))
+        train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', fold=fold-1)
+        test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', fold=fold-1)
+        test_dataset.mean_vals = train_dataset.mean_vals
+        test_dataset.std_vals = train_dataset.std_vals
+        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
 
-    def collect_metrics(dataloader, dataset, mode):
         model.eval()
+        assert len(test_dataloader) == len(test_dataset.samples), "should be equal"
+
         with torch.no_grad():
-            for i, (batch_x, batch_y) in enumerate(dataloader):
-                batch_x = batch_x.to(config.device)
-                batch_y = batch_y.to(config.device)
+            if model_str == 'lstm':
+                for idx, (batch_x, pixel_emb, all_years_embs, flag, batch_y) in enumerate(test_dataloader):
+                    batch_x = batch_x.to(config.device)
+                    _, prediction = model(batch_x)
+                    prediction = prediction.cpu().numpy().reshape(-1)
 
-                _, prediction = model(batch_x)
-                pred = prediction.cpu().numpy().reshape(-1)
-                target = batch_y.cpu().numpy().reshape(-1)
+                    site = test_dataset.samples[idx][0]
+                    year = test_dataset.samples[idx][1]
+                    batch_y = batch_y.cpu().numpy().reshape(-1)
+                    mask = ~np.isnan(batch_y)
 
-                mask = ~np.isnan(target)
-                if np.sum(mask) == 0:
-                    continue
+                    site_trues[site].extend(batch_y[mask])
+                    site_preds[site].extend(prediction[mask])
+                    all_predictions[(site, year)] = (prediction, batch_y[mask])
+            elif model_str == 'lstm_alphaearth':
+                for idx, (batch_x, pixel_emb, all_years_embs, flag, batch_y) in enumerate(test_dataloader):
+                    batch_x = batch_x.to(config.device)
+                    pixel_emb = pixel_emb.to(config.device)
+                    all_years_embs = all_years_embs.to(config.device)
+                    flag = flag.to(config.device)
+                    _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
+                    prediction = prediction.cpu().numpy().reshape(-1)
 
-                valid_target = target[mask]
-                valid_pred = pred[mask]
-                
-                pred_vs_true_data['true'].extend(valid_target.tolist())
-                pred_vs_true_data['pred'].extend(valid_pred.tolist())
-                pred_vs_true_data['type'].extend([mode] * len(valid_target))
+                    site = test_dataset.samples[idx][0]
+                    year = test_dataset.samples[idx][1]
+                    all_predictions[(site, year)] = prediction
 
+                    batch_y = batch_y.cpu().numpy().reshape(-1)
+                    mask = ~np.isnan(batch_y)
+                    site_trues[site].extend(batch_y[mask])
+                    site_preds[site].extend(prediction[mask])
+                    all_predictions[(site, year)] = (prediction, batch_y[mask])
+    
+    agg_data = []
+    all_predictions = {}
+    counter = 0
 
-    collect_metrics(train_dataloader, train_dataset, 'train')
-    collect_metrics(test_dataloader, test_dataset, 'test')
+    for site in site_trues.keys():
+        y_true = np.array(site_trues[site])
+        y_pred = np.array(site_preds[site])
+        
+        all_predictions[site] = {'y_true': y_true, 'y_pred': y_pred}
 
-    plt.figure(figsize=(10, 8))
-    
-    all_true = np.array(pred_vs_true_data['true'])
-    all_pred = np.array(pred_vs_true_data['pred'])
-    all_types = np.array(pred_vs_true_data['type'])
-    
-    train_mask = (all_types == 'train')
-    test_mask = (all_types == 'test')
-    
-    plt.scatter(all_true[train_mask], all_pred[train_mask], 
-                alpha=0.3, c='blue', s=15, label='Train')
-    plt.scatter(all_true[test_mask], all_pred[test_mask], 
-                alpha=0.5, c='red', s=20, marker='^', label='Test')
-    
-    min_val = min(np.min(all_true), np.min(all_pred))
-    max_val = max(np.max(all_true), np.max(all_pred))
-    
-    plt.plot([min_val, max_val], [min_val, max_val], 'k--', lw=2, label='1:1 Line (Perfect Prediction)')
-    
-    plt.title('Predicted vs. True Values', fontsize=16)
-    plt.xlabel('True Values (Label Y)', fontsize=14)
-    plt.ylabel('Predicted Values (Predicted Y)', fontsize=14)
-    
-    plt.xlim(min_val, max_val)
-    plt.ylim(min_val, max_val)
-    
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    
-    plt.savefig(f'figure/{args.dataset}_consumption_pred_vs_true.pdf', dpi=300)
-    plt.close()
-
-def plot_individual_sites_timeseries():
-    path = f'../model_save/lstm/inter_chamber.pth'
-    model = LSTM(config).to(config.device)
-    model.load_state_dict(torch.load(path, weights_only=True))
-    model.eval()
-    
-    test_dataset = ChamberInterpolationDataset(config, mode='test')
-    test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=True) 
-    train_dataset = ChamberInterpolationDataset(config, mode='train')
-    
-    test_dataset.mean_vals = train_dataset.mean_vals
-    test_dataset.std_vals = train_dataset.std_vals
-    
-    fig, axes = plt.subplots(len(test_dataloader), 1, figsize=(16, 6*len(test_dataloader)))
-    
-    plotted_count = 0
-    
-    with torch.no_grad():
-        for i, (batch_x, batch_y) in enumerate(test_dataloader):
-                
-            batch_x = batch_x.to(config.device)
-            batch_y = batch_y.to(config.device)
+        if len(y_true) < 2:
+            counter += 1
+            print(f"Info: Site {site} has {len(y_true)} valid points, skipping RMSE and R2 calculation.")
+            continue
             
-            
-            _, prediction = model(batch_x)
-            pred = prediction.cpu().numpy().reshape(-1) 
-            target = batch_y.cpu().numpy().reshape(-1) 
+        rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+        r2 = r2_score(y_true, y_pred)
 
-            pred = pred * test_dataset.y_std + test_dataset.y_mean
-            target = target * test_dataset.y_std + test_dataset.y_mean
+        agg_data.append({
+            'site': site,
+            'RMSE': rmse,
+            'R2': r2,
+            'valid_points': len(y_true)
+        })
+        if r2 < -100:
+            print(f"Info: Site {site} has R2 = {r2}")
+            worst_site = site
+            worst_r2 = r2
 
-            mask = ~np.isnan(target)
-            if np.sum(mask) == 0:
-                continue
-                
-            valid_target = target[mask]
-            valid_pred = pred[mask]
-            
-            R2 = r2_score(valid_target, valid_pred)
-            rmse = np.sqrt(mean_squared_error(valid_target, valid_pred))
-            val_range = np.max(valid_target) - np.min(valid_target)
-            nrmse = rmse / val_range if val_range != 0 else 0
+            print(f"🚨 锁定最差站点: {worst_site}")
+            print(f"📊 该点 R2: {worst_r2:.2f}")
 
-            ax = axes[plotted_count]
-            
-            ax.plot(target, label='Ground Truth', linewidth=3, color='blue', linestyle='solid', marker='o', markersize=8)
-            ax.plot(pred, label='lstm', linewidth=3, color='green', alpha=0.8)
 
-            ax.set_title(f'nrmse: {nrmse:.4f}, R2: {R2:.4f}', fontsize=22, fontweight='bold')
+            fig, ax = plt.subplots(figsize=(12, 6))
 
-            ax.set_xlabel('Month of Year', fontsize=26, fontweight='bold')
-            ax.set_ylabel('Methane Consumption', fontsize=26, fontweight='bold')
+            ax.plot(y_true, label='True Values (Observation)', 
+                    marker='o', linestyle='-', color='tab:blue', alpha=0.8, linewidth=2)
 
-            ax.legend(loc='best', fontsize=18)
-            
-            ax.set_xticks(range(12))
-            ax.set_xticklabels(range(1, 13), fontsize=24)
-            ax.tick_params(axis='y', labelsize=24)
+            ax.plot(y_pred, label='Predicted Values (Model)', 
+                    marker='x', linestyle='--', color='tab:red', alpha=0.8, linewidth=2)
 
-            ax.grid(True, alpha=0.3)
-            
-            plotted_count += 1
-            
+            ax.set_title(f'Time Series for the Worst Site: {worst_site}\n$R^2$ = {worst_r2:.2f}', fontsize=14, pad=15)
+            ax.set_xlabel('Sample Index (Time/Months)', fontsize=12)
+            ax.set_ylabel('Methane Emission', fontsize=12)
+            ax.legend(fontsize=12, loc='upper left')
+            ax.grid(True, linestyle=':', alpha=0.7)
+
+            plt.tight_layout()
+            plt.savefig(f'figure/worst_site_{worst_site}_{model_str}.pdf', dpi=300)
+
+    df_res = pd.DataFrame(agg_data)
+    df_res[['lat', 'lon']] = df_res['site'].str.split('_', expand=True).astype(float)
+    print("min R2:", df_res['R2'].min())
+    print("max R2:", df_res['R2'].max())
+
+    print("min RMSE:", df_res['RMSE'].min())
+    print("max RMSE:", df_res['RMSE'].max())
+    print(f"Total sites: {len(df_res)}, Sites with insufficient data: {counter}")
+
+    df_res['size_bins'] = pd.qcut(df_res['RMSE'], q=4, labels=[10, 20, 30, 40])
+    
+    fig = plt.figure(figsize=(14, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.8, edgecolor='dimgray')
+    ax.add_feature(cfeature.BORDERS, linewidth=0.5, linestyle=':', edgecolor='gray')
+    ax.add_feature(cfeature.LAND, facecolor='whitesmoke')
+    ax.add_feature(cfeature.OCEAN, facecolor='aliceblue')
+
+    scatter = ax.scatter(
+        df_res['lon'], df_res['lat'],
+        c=df_res['R2'], cmap='RdBu', 
+        s=df_res['size_bins'], 
+        norm=SymLogNorm(
+            linthresh=0.5,   # 在 -0.5 到 0.5 之间使用线性映射（颜色变化明显）
+            linscale=1.0,    # 线性区间的拉伸比例
+            vmin=-1000,       # 设定你数据中可能出现的最差极小值
+            vmax=1           # R2 最大值依然是 1
+            ),
+        alpha=0.85, 
+        edgecolors='black', 
+        linewidth=0.6,
+        transform=ccrs.PlateCarree(),
+        zorder=5 
+    )
+
+    cbar = plt.colorbar(scatter, ax=ax, orientation='horizontal', pad=0.05, shrink=0.6)
+    cbar.set_label(r'Mean $R^2$ (Clipped to [-1, 1])', fontsize=12)
+
+    handles, labels = scatter.legend_elements(prop="sizes", alpha=0.6)
+    legend_labels = ["Low Error", "Medium Low", "Medium High", "High Error"]
+    ax.legend(handles, legend_labels, title="Mean NRMSE", loc='lower left', bbox_to_anchor=(0.02, 0.05))
+
+    plt.title(f'Spatial Extrapolation Performance (Model: {model_str})', fontsize=15, pad=15)
     plt.tight_layout()
-    plt.savefig(f'figure/{args.dataset}_10_sites_scrollable.pdf', dpi=300)
-    plt.close()
+    # plt.show()
+    plt.savefig(f'figure/spatial_map_{model_str}.pdf', dpi=300)
+    
+    return df_res, all_predictions
 
 def main():
     if args.dataset == "chamber":
-        draw_all_chamber_plots(["LSTM", 'lstm_alphaearth', 'lstm_alphaearth_spatial'])
+        # draw_all_chamber_plots(["LSTM", 'lstm_alphaearth'])
         # draw_summary_and_map()
         # plot_individual_sites_timeseries()
-
+        draw_spatial_map('lstm_alphaearth')
 main()

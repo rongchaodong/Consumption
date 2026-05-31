@@ -1,40 +1,16 @@
 import torch
 import torch.nn as nn
 
-class TemporalEmbeddingInfiller(nn.Module):
-    def __init__(self, emb_dim=64, n_heads=4, year_range=(1950, 2030)):
-        super().__init__()
-        self.year_embed = nn.Embedding(year_range[1] - year_range[0], emb_dim)
-        self.year_offset = year_range[0]
-        self.cross_attn = nn.MultiheadAttention(emb_dim, n_heads, batch_first=True)
-        self.norm = nn.LayerNorm(emb_dim)
-
-        # get 17-25 year embedding
-        
-    def forward(self, target_years, known_years, known_embs):
-        """
-        target_years: [B] — years to predict
-        known_years: [B, K] — known years (K years)
-        known_embs: [B, K, 64] — known embeddings
-        """
-        q = self.year_embed(target_years - self.year_offset).unsqueeze(1)  # [B,1,D]
-        k_time = self.year_embed(known_years - self.year_offset)  # [B,K,D]
-        
-        # Key fuses temporal and embedding information
-        kv = k_time + known_embs  # [B,K,D]
-        
-        out, attn_weights = self.cross_attn(q, kv, known_embs)  # value is still the original embedding
-        return self.norm(out.squeeze(1))  # [B, 64]
-
 class Base_LSTM(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self.lstm = nn.LSTM(configs.input_size, configs.hidden_size, num_layers=3, batch_first=True, dropout=0.2)
-        self.head = nn.Sequential(
-            nn.Linear(configs.hidden_size, configs.hidden_size // 4),
-            nn.GELU(),
-            nn.Linear(configs.hidden_size // 4, configs.output_size)
-        )
+        # self.head = nn.Sequential(
+        #     nn.Linear(configs.hidden_size, configs.hidden_size // 4),
+        #     nn.GELU(),
+        #     nn.Linear(configs.hidden_size // 4, configs.output_size)
+        # )
+        self.head = nn.Linear(configs.hidden_size, configs.output_size)
     def forward(self, x):
         out, _ = self.lstm(x)
         pred = self.head(out).squeeze(-1)
@@ -48,27 +24,26 @@ class LSTM_AlphaEarth_v2(nn.Module):
         hidden = configs.hidden_size
         
         if use_spatial_attn:
-            self.spatial_attn = nn.MultiheadAttention(emb_dim, num_heads=4, batch_first=True)
+            self.spatial_attn = nn.MultiheadAttention(emb_dim, num_heads=4, batch_first=True, dropout=0.2)
             self.norm = nn.LayerNorm(emb_dim)
         
         self.encoder = nn.Sequential(
             nn.Linear(configs.input_size + emb_dim, hidden),
+            nn.Dropout(p=0.2),
             nn.GELU(),
-            nn.Linear(hidden, hidden)
+            nn.Linear(hidden, hidden),
+            nn.Dropout(p=0.2),
         )
         self.lstm = nn.LSTM(hidden, hidden, num_layers=3, batch_first=True, dropout=0.2)
-        self.head = nn.Sequential(
-            nn.Linear(hidden, hidden // 4),
-            nn.GELU(),
-            nn.Linear(hidden // 4, configs.output_size)
-        )
+        self.head = nn.Linear(hidden, configs.output_size)
 
         self.yearly_query_proj = nn.Linear(configs.input_size, emb_dim)
         self.query_proj = nn.Linear(configs.input_size + emb_dim, emb_dim)
-        self.year_infiller = nn.MultiheadAttention(emb_dim, num_heads=8, batch_first=True)
+        self.year_infiller = nn.MultiheadAttention(emb_dim, num_heads=8, batch_first=True, dropout=0.2)
         self.year_norm = nn.LayerNorm(emb_dim)
+        self.out_dropout = nn.Dropout(p=0.2)
     
-    def forward(self, x_features, hidden_states, pixel_embs, all_years_embs, flag=torch.tensor([False])):
+    def forward(self, x_features, pixel_embs, all_years_embs, flag=torch.tensor([False])):
         """
         x_features: [B, T, input_size]
         hidden_states: [B, T, hidden_size]
@@ -90,7 +65,7 @@ class LSTM_AlphaEarth_v2(nn.Module):
             kv = sub_all_years_embs.permute(0, 2, 1, 3).reshape(M * N, K, D)  # [B_sub*9, 8, 64]
             sub_pixel_embs, yearly_attn_weight = self.year_infiller(query, kv, kv)  # [B_sub*9, 64]
             sub_pixel_embs = sub_pixel_embs.reshape(M, N, D)  # [B_sub, 9, 64]
-            sub_pixel_embs = self.year_norm(sub_pixel_embs)
+            sub_pixel_embs = self.year_norm(self.out_dropout(sub_pixel_embs))
             pixel_embs[flag] = sub_pixel_embs
 
 
