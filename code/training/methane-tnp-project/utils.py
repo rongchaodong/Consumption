@@ -3,6 +3,113 @@ import os
 import numpy as np
 from sklearn.metrics import r2_score, mean_squared_error
 import matplotlib.pyplot as plt
+import torch.nn as nn
+
+def window_partition(x: torch.Tensor, window_size: int) -> torch.Tensor:
+    """
+    Partitions a 2D grid into non-overlapping local windows.
+    Args:
+        x: [B, H, W, C]
+        window_size (int): window size (e.g., 8)
+    Returns:
+        windows: [B * num_windows, window_size * window_size, C]
+    """
+    B, H, W, C = x.shape
+    x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
+    # Permute to group windows together: [B, H//Ws, W//Ws, Ws, Ws, C]
+    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous()
+    # Flatten spatial dimensions within each window
+    windows = windows.view(-1, window_size * window_size, C)
+    return windows
+
+def window_reverse(windows: torch.Tensor, window_size: int, H: int, W: int) -> torch.Tensor:
+    """
+    Merges local windows back into the full 2D grid.
+    Args:
+        windows: [B * num_windows, window_size * window_size, C]
+    Returns:
+        x: [B, H, W, C]
+    """
+    B = int(windows.shape[0] / (H * W / window_size / window_size))
+    x = windows.view(B, H // window_size, W // window_size, window_size, window_size, -1)
+    x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
+    return x
+
+class SwinAttentionLayer(nn.Module):
+    """
+    Swin Transformer Block adapted for 1D flattened inputs representing a 2D physical grid.
+    """
+    def __init__(self, d_model: int, n_heads: int = 8, window_size: int = 8, 
+                 shift_size: int = 0, grid_h: int = 32, grid_w: int = 64, dropout: float = 0.0):
+        super().__init__()
+        self.d_model = d_model
+        self.window_size = window_size
+        self.shift_size = shift_size
+        self.grid_h = grid_h
+        self.grid_w = grid_w
+        
+        assert grid_h % window_size == 0, "Grid height must be divisible by window size."
+        assert grid_w % window_size == 0, "Grid width must be divisible by window size."
+        
+        # Standard PyTorch MHSA (highly optimized, handles FlashAttention automatically)
+        self.mhsa = nn.MultiheadAttention(
+            embed_dim=d_model, num_heads=n_heads,
+            dropout=dropout, batch_first=True
+        )
+        
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.attn_dropout = nn.Dropout(dropout)
+        
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+        )
+        self.ffn_dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: [B, L, C] (where L = grid_h * grid_w = 2048)
+        B, L, C = x.shape
+        shortcut = x
+        
+        x = self.norm1(x)
+        
+        # 1. Reshape 1D sequence back to 2D physical grid
+        x = x.view(B, self.grid_h, self.grid_w, C)
+        
+        # 2. Cyclic Shift (The "S" in Swin: allows cross-window communication)
+        if self.shift_size > 0:
+            shifted_x = torch.roll(x, shifts=(-self.shift_size, -self.shift_size), dims=(1, 2))
+        else:
+            shifted_x = x
+            
+        # 3. Partition grid into non-overlapping windows
+        # x_windows shape: [B * num_windows, window_size^2, C]
+        x_windows = window_partition(shifted_x, self.window_size)
+        
+        # 4. Perform localized Self-Attention
+        # Here, the sequence length is only window_size^2 (e.g., 64). Extremely fast!
+        attn_windows, _ = self.mhsa(x_windows, x_windows, x_windows)
+        
+        # 5. Reverse the window partition
+        shifted_x = window_reverse(attn_windows, self.window_size, self.grid_h, self.grid_w)
+        
+        # 6. Reverse the cyclic shift
+        if self.shift_size > 0:
+            x = torch.roll(shifted_x, shifts=(self.shift_size, self.shift_size), dims=(1, 2))
+        else:
+            x = shifted_x
+            
+        # 7. Flatten back to 1D sequence
+        x = x.view(B, L, C)
+        
+        # 8. Residual connections & FFN
+        x = shortcut + self.attn_dropout(x)
+        x = x + self.ffn_dropout(self.ffn(self.norm2(x)))
+        
+        return x
 
 
 def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):

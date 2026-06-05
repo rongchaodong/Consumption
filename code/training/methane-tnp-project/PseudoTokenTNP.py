@@ -7,6 +7,7 @@ import itertools
 import math
 import torch.distributions as td
 import torch.nn.functional as F
+from utils import SwinAttentionLayer
 
 class MLP(nn.Module):
     def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2, dropout: float = 0.0):
@@ -755,6 +756,9 @@ class PseudoTokenTNP(nn.Module):
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
         self.use_spatiotemporal_embedding = use_spatiotemporal_embedding
+        window_size = 4
+        # Shift size is strictly half of the window size
+        shift_size = window_size // 2
         self.x_encoder_dropout = nn.Dropout(dropout)
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
@@ -771,8 +775,14 @@ class PseudoTokenTNP(nn.Module):
 
         self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64), dropout=dropout)
         
+        # self.MHSA_encoder = nn.ModuleList([
+        #     MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
+        # ])
+
         self.MHSA_encoder = nn.ModuleList([
-            MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
+            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
+            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=shift_size, dropout=dropout),
+            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
         ])
 
         self.mhca_layers = nn.ModuleList([
