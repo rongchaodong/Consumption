@@ -16,6 +16,7 @@ parser.add_argument("--use_temporal", action="store_true", help="Enable temporal
 parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
 parser.add_argument("--driver", action="store_true", help="Whether to include driver consistency loss in TNP")
 parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
 args = parser.parse_args()
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
@@ -119,6 +120,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         use_temporal=use_temporal,
         driver_aware_search=args.driver,
         top_k=args.topk,
+        top_k_neighbor=args.neighbor_k,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

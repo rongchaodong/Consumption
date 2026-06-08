@@ -174,6 +174,9 @@ class MHCAGridDecoder(nn.Module):
         self.roll_dims = roll_dims
         self.spatial_dims = spatial_dims
         self.driver_aware_search = driver_aware_search
+        self.driver_dims = 17
+
+        self.projection = nn.Linear(self.driver_dims, self.driver_dims) if driver_aware_search and spatial_dims is not None and len(spatial_dims) > 4 else None
 
     def forward(
         self, xc: torch.Tensor, zc: torch.Tensor, xt: torch.Tensor, zt: torch.Tensor
@@ -190,8 +193,15 @@ class MHCAGridDecoder(nn.Module):
                 # print("Using spatial_dims for nearest neighbor search:", spatial_dims)
                 xc_flat, _ = flatten_grid(xc)  # (B, M, d_x)
                 spatial_dims_list = list(self.spatial_dims)
-                grid_feats = xc_flat[..., spatial_dims_list]  # (B, M, len(spatial_dims))
-                target_feats = xt[..., spatial_dims_list]  # (B, Nt, len(spatial_dims))
+
+                if len(spatial_dims_list) > 4:
+                    grid_feats = xc_flat[..., 3:20]  # (B, M, len(spatial_dims))
+                    target_feats = xt[..., 3:20]  # (B, Nt, len(spatial_dims))
+                    grid_feats = self.projection(grid_feats)
+                    target_feats = self.projection(target_feats)
+                else:
+                    grid_feats = xc_flat[..., spatial_dims_list]  # (B, M, len(spatial_dims))
+                    target_feats = xt[..., spatial_dims_list]  # (B, Nt, len(spatial_dims))
 
                 distances = torch.cdist(target_feats, grid_feats)  # (B, Nt, M)
                 _, top_k_idx = torch.topk(distances, k=self.top_k_ctot, dim=-1, largest=False)  # (B, Nt, top_k_ctot)
@@ -751,7 +761,7 @@ class TemporalGridGRU(nn.Module):
         return z_out, h_new
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 100,driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -775,15 +785,15 @@ class PseudoTokenTNP(nn.Module):
 
         self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64), dropout=dropout)
         
-        # self.MHSA_encoder = nn.ModuleList([
-        #     MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
-        # ])
-
         self.MHSA_encoder = nn.ModuleList([
-            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
-            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=shift_size, dropout=dropout),
-            SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
+            MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
         ])
+
+        # self.MHSA_encoder = nn.ModuleList([
+        #     SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
+        #     SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=shift_size, dropout=dropout),
+        #     SwinAttentionLayer(d_model=d_model, n_heads=8, window_size=window_size, shift_size=0, dropout=dropout),
+        # ])
 
         self.mhca_layers = nn.ModuleList([
             MHCALayer(d_model, n_heads = 8, dropout=dropout) for _ in range(3) # num_layers = 3
@@ -798,12 +808,14 @@ class PseudoTokenTNP(nn.Module):
         # testing: 'sand', 'PREC', 'TAIR', bad results
         # testing: sand and SM: no good
         # tesging: vegetation type, tair, sm: no good
+        # testing: try all 17 drivers with a linear projection: no good
+        # try with topk: k = 2, 3, 4
         if driver_aware_search:
-            spatial_dims = (10, 17, 19) 
-            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, spatial_dims=spatial_dims, driver_aware_search=driver_aware_search)
+            spatial_dims = tuple(range(3, 20))
+            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=top_k_neighbor, spatial_dims=spatial_dims, driver_aware_search=driver_aware_search)
         else:
             # spatial_dims = (1, 2)  # lat, lon
-            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=1, roll_dims=(-1,))
+            self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=top_k_neighbor, roll_dims=(-1,))
 
         self.likehood = HeteroscedasticNormalLikelihood()
         
