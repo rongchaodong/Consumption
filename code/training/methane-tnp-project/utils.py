@@ -279,6 +279,7 @@ def predict_all_stations(model, gen, train_gen, device,
     for sid in eval_sids:
         # --- Infer year from time variable ---
         h = None
+        z_current = None
         time_vals = gen.chamber_x[sid, :, 0]
         first_valid = np.where(~np.isnan(time_vals))[0]
         if len(first_valid) == 0:
@@ -310,11 +311,15 @@ def predict_all_stations(model, gen, train_gen, device,
             xc_grid_cpu, yc_grid_cpu = get_tem_cache(eval_year_idx, month)
             xc_grid = xc_grid_cpu.unsqueeze(0).to(device)
             yc_grid = yc_grid_cpu.unsqueeze(0).to(device)
+            xc_grid_up10 = xc_grid.clone()
+            xc_grid_up10[..., 17] += 10 / gen.tem_x_std[17]
 
             # --- Context Chamber data for this month ---
             xc_off_cpu, yc_off_cpu = get_context_cache(year, month)
             xc_off = xc_off_cpu.to(device)
             yc_off = yc_off_cpu.to(device)
+            xc_off_up10 = xc_off.clone()
+            xc_off_up10[..., 17] += 10 / gen.chamber_x_std[17]
 
             tx_all, ty_all, target_valid_mask = get_target_cache(month)
 
@@ -324,7 +329,7 @@ def predict_all_stations(model, gen, train_gen, device,
 
             with torch.no_grad():
                 if use_temporal:
-                    dist, driver_dist, methane_from_driver, h = model.forward_single_month(xc_grid, yc_grid, xc_off, yc_off, xt, h)
+                    dist, driver_dist, methane_from_driver, h, z_current, q10_loss = model.forward_single_month(xc_grid, yc_grid, xc_off, yc_off, xt, h, xc_grid_up10, xc_off_up10, z_current)
                 else:
                     dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
 

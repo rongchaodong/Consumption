@@ -761,7 +761,7 @@ class TemporalGridGRU(nn.Module):
         return z_out, h_new
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -770,6 +770,7 @@ class PseudoTokenTNP(nn.Module):
         # Shift size is strictly half of the window size
         shift_size = window_size // 2
         self.x_encoder_dropout = nn.Dropout(dropout)
+        self.q10_constraint = q10_constraint
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
@@ -809,7 +810,7 @@ class PseudoTokenTNP(nn.Module):
         # testing: sand and SM: no good
         # tesging: vegetation type, tair, sm: no good
         # testing: try all 17 drivers with a linear projection: no good
-        # try with topk: k = 2, 3, 4
+        # try with topk: k = 2, 3, 4: no good..., which is reasonable
         if driver_aware_search:
             spatial_dims = tuple(range(3, 20))
             self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=top_k_neighbor, spatial_dims=spatial_dims, driver_aware_search=driver_aware_search)
@@ -822,7 +823,10 @@ class PseudoTokenTNP(nn.Module):
         if use_temporal:
             self.temporal_gru = TemporalGridGRU(d_model, num_layers=1)
 
-    def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None):
+        self.q10_decider = 12 # lat, lon, static features
+        self.q10_generator = MLP(self.q10_decider, 1, hidden_dim=d_model, layers=2, dropout=dropout)
+
+    def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None, xc_grid_up10=None, xc_off_up10=None, z_prev=None):
         yc_off, yt = preprocess_observations(xt, yc_off)
         
         # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
@@ -857,6 +861,34 @@ class PseudoTokenTNP(nn.Module):
             zc_grid_flat, h_new = self.temporal_gru(zc_grid_flat, h_prev)
             zc_grid = unflatten_fn(zc_grid_flat)
 
+        q10_loss = 0.0
+        z_current = zc_grid
+        if self.q10_constraint and xc_grid_up10 is not None and xc_off_up10 is not None and z_prev is not None:
+            xc_grid_up10_encoded = self.x_encoder(xc_grid_up10)
+            xc_off_up10_encoded = self.x_encoder(xc_off_up10)
+            if self.use_spatiotemporal_embedding:
+                xc_grid_up10_encoded = self.x_encoder_dropout(xc_grid_up10_encoded)
+                xc_off_up10_encoded = self.x_encoder_dropout(xc_off_up10_encoded)
+            zc_up10 = torch.cat((xc_off_up10_encoded, yc_encoded), dim=-1)
+            zc_grid_up10 = torch.cat((xc_grid_up10_encoded, yc_grid_encoded), dim=-1)
+            zc_up10 = self.xy_encoder(zc_up10)
+            zc_grid_up10 = self.xy_grid_encoder(zc_grid_up10)
+            _, zc_grid_up10 = self.grid_encoder(xc_off_up10, zc_up10, xc_grid_up10, zc_grid_up10)
+
+            if self.use_temporal:
+                zc_grid_up10_flat, _ = flatten_grid(zc_grid_up10)
+                zc_grid_up10_flat, _ = self.temporal_gru(zc_grid_up10_flat, h_prev)
+                zc_grid_up10 = unflatten_fn(zc_grid_up10_flat) # z_t(T+10)
+            
+            q10_grid = self.q10_generator(xc_grid[:, :, :, 1:13])  # (B, 32, 64, 1)
+            q10_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_grid)
+
+            dz_dt_temp = zc_grid - z_prev
+            dz_dt_temp_up10 = zc_grid_up10 - z_prev
+
+            q10_loss = torch.nn.functional.mse_loss(dz_dt_temp_up10, dz_dt_temp * q10_diagonal)
+
+
         # transformer encoder: do the MHSA magic
         zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
         for layer in self.MHSA_encoder:
@@ -871,9 +903,9 @@ class PseudoTokenTNP(nn.Module):
             driver_distribution = self.likehood(self.driver_head(zt))
             predicted_drivers = driver_distribution.loc  # (B, Nt, 19)
             methane_from_drivers = self.likehood(self.driver_to_methane_head(predicted_drivers))
-            return distribution, driver_distribution, methane_from_drivers, h_new
+            return distribution, driver_distribution, methane_from_drivers, h_new, z_current, q10_loss
         
-        return distribution, None, None, h_new
+        return distribution, None, None, h_new, z_current, q10_loss
 
     def forward(self, xc_grid, yc_grid, xc_off, yc_off, xt):
         yc_off, yt = preprocess_observations(xt, yc_off)
