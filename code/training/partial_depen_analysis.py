@@ -9,10 +9,10 @@ from alpha_earth import LSTM_AlphaEarth_v2, Base_LSTM
 from config import Config
 
 config = Config()
-# model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
-# model.load_state_dict(torch.load('../model_save/lstm_alphaearth/chamber_temporal_obs.pth', weights_only=True))
-model = Base_LSTM(config).to(config.device)
-model.load_state_dict(torch.load('../model_save/alpha/chamber_temporal_base.pth', weights_only=True))
+model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
+model.load_state_dict(torch.load('../model_save/alpha/chamber_temporal_residual.pth', weights_only=True))
+# model = Base_LSTM(config).to(config.device)
+# model.load_state_dict(torch.load('../model_save/alpha/chamber_temporal_base.pth', weights_only=True))
 model.eval()
 
 train_dataset = ChamberAllDataset(config, mode='train', task_type='temporal')
@@ -56,7 +56,7 @@ def generate_pdp_for_feature(model, test_dataset:ChamberAllDataset, test_dataloa
                 all_years_embs = all_years_embs.to(device)
                 flag = flag.to(device)
                 
-                _, pred = model(x_features_perturbed)
+                _, pred = model(x_features_perturbed, pixel_embs, all_years_embs, flag)
                 
                 batch_preds.append(pred.cpu().numpy().flatten())
                 

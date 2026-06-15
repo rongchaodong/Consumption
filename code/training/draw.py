@@ -9,6 +9,7 @@ from dataset import ChamberInterpolationDataset, FluxnetBaselineDataset, Fluxnet
 from learnable_hierarchical import LearnableHierarchicalWrapper
 import geopandas as gpd
 from matplotlib.colors import SymLogNorm
+from matplotlib.colors import TwoSlopeNorm
 
 import argparse
 import math 
@@ -531,41 +532,296 @@ def draw_spatial_map(model_str):
     ax.add_feature(cfeature.LAND, facecolor='whitesmoke')
     ax.add_feature(cfeature.OCEAN, facecolor='aliceblue')
 
+    norm = TwoSlopeNorm(vmin=-1000, vcenter=0, vmax=1)
+
+    neg_color = '#8B0000'
+
+    from matplotlib.cm import get_cmap
+    import matplotlib.colors as mcolors
+    pos_colors = get_cmap('Blues')(np.linspace(0.3, 1.0, 256))
+    neg_colors = np.array([mcolors.to_rgba(neg_color)] * 1) 
+
+    all_colors = np.vstack([neg_colors, pos_colors])
+    custom_cmap = mcolors.ListedColormap(all_colors)
+    boundaries = np.concatenate([[-1000, 0], np.linspace(0, 1, 257)[1:]])
+    norm = mcolors.BoundaryNorm(boundaries, custom_cmap.N)
+
     scatter = ax.scatter(
         df_res['lon'], df_res['lat'],
-        c=df_res['R2'], cmap='RdBu', 
-        s=df_res['size_bins'], 
-        norm=SymLogNorm(
-            linthresh=0.5,   # 在 -0.5 到 0.5 之间使用线性映射（颜色变化明显）
-            linscale=1.0,    # 线性区间的拉伸比例
-            vmin=-1000,       # 设定你数据中可能出现的最差极小值
-            vmax=1           # R2 最大值依然是 1
-            ),
-        alpha=0.85, 
-        edgecolors='black', 
+        c=df_res['R2'], cmap=custom_cmap,
+        s=df_res['size_bins'],
+        norm=norm,
+        alpha=0.85,
+        edgecolors='black',
         linewidth=0.6,
         transform=ccrs.PlateCarree(),
-        zorder=5 
+        zorder=5
     )
 
-    cbar = plt.colorbar(scatter, ax=ax, orientation='horizontal', pad=0.05, shrink=0.6)
-    cbar.set_label(r'Mean $R^2$ (Clipped to [-1, 1])', fontsize=12)
+    cbar = plt.colorbar(scatter, ax=ax, orientation='horizontal', extend='min', pad=0.05, shrink=0.6)
+    cbar.set_label(r'Mean $R^2$ per site', fontsize=12)
+    cbar.set_ticks([-1000, 0, 0.25, 0.5, 0.75, 1.0])
+    cbar.set_ticklabels(['<0', '0', '0.25', '0.5', '0.75', '1'])
 
     handles, labels = scatter.legend_elements(prop="sizes", alpha=0.6)
     legend_labels = ["Low Error", "Medium Low", "Medium High", "High Error"]
     ax.legend(handles, legend_labels, title="Mean NRMSE", loc='lower left', bbox_to_anchor=(0.02, 0.05))
 
-    plt.title(f'Spatial Extrapolation Performance (Model: {model_str})', fontsize=15, pad=15)
+    plt.title(f'Spatial Extrapolation', fontsize=15, pad=15)
     plt.tight_layout()
     # plt.show()
     plt.savefig(f'figure/spatial_map_{model_str}.pdf', dpi=300)
     
     return df_res, all_predictions
 
+
+def draw_r2_scatter_analysis(model_str: str, r2_floor: float = -10.0, r2_ceiling: float = 0.9):
+    driver_names = ['clelev', 'Clay', 'Sand', 'Silt', 'cltveg', 'Ph', 'Bd', 
+                    'vegetation_type_11', 'climatetype', 'SOC', 'ch4_concentration', 
+                    'ko2_concentration', 'precipitation', 'solar radiation', 
+                    'temperature', 'vapor_pressure', 'soil_moisture']
+    if model_str == 'lstm':
+        model_builder = lambda: Base_LSTM(config)
+        path_template = '../model_save/lstm/chamber_spatial_baseline_fold{fold}.pth'
+    elif model_str == 'lstm_alphaearth':
+        model_builder = lambda: LSTM_AlphaEarth_v2(config, use_spatial_attn=False)
+        path_template = '../model_save/alpha/chamber_spatial_residual_fold{fold}.pth'
+    else:
+        raise ValueError("model_str must be 'lstm' or 'lstm_alphaearth'")
+
+    site_trues = defaultdict(list)
+    site_preds = defaultdict(list)
+    site_features = defaultdict(list)
+
+    for fold in range(1, 6):
+        model = model_builder().to(config.device)
+        path = path_template.format(fold=fold)
+        model.load_state_dict(torch.load(path, weights_only=True))
+
+        train_dataset = ChamberAllDataset(config, mode='train', task_type='spatial', fold=fold - 1)
+        test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', fold=fold - 1)
+        test_dataset.mean_vals = train_dataset.mean_vals
+        test_dataset.std_vals = train_dataset.std_vals
+        test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
+
+        f_mean = test_dataset.mean_vals.cpu().numpy() if torch.is_tensor(test_dataset.mean_vals) else test_dataset.mean_vals
+        f_std = test_dataset.std_vals.cpu().numpy() if torch.is_tensor(test_dataset.std_vals) else test_dataset.std_vals
+        f_mean = f_mean[3:]
+        f_std = f_std[3:]
+
+        model.eval()
+        with torch.no_grad():
+            for idx, (batch_x, pixel_emb, all_years_embs, flag, batch_y) in enumerate(test_dataloader):
+                if model_str == 'lstm':
+                    batch_x = batch_x.to(config.device)
+                    _, prediction = model(batch_x)
+                else:
+                    batch_x = batch_x.to(config.device)
+                    pixel_emb = pixel_emb.to(config.device)
+                    all_years_embs = all_years_embs.to(config.device)
+                    flag = flag.to(config.device)
+                    _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
+
+                prediction = prediction.cpu().numpy().reshape(-1)
+                batch_y = batch_y.cpu().numpy().reshape(-1)
+
+                batch_x_np = batch_x.cpu().numpy().reshape(-1, len(driver_names))
+                batch_x_unnorm = batch_x_np * f_std + f_mean
+
+                mask = ~np.isnan(batch_y)
+                if not mask.any():
+                    continue
+
+                site = test_dataset.samples[idx][0]
+                site_trues[site].extend(batch_y[mask])
+                site_preds[site].extend(prediction[mask])
+                site_features[site].extend(batch_x_unnorm[mask])
+
+    rows = []
+    less_than_two_sites = {}
+    for site in site_trues.keys():
+        y_true = np.asarray(site_trues[site], dtype=float)
+        y_pred = np.asarray(site_preds[site], dtype=float)
+        if y_true.size < 2:
+            less_than_two_sites[site] = y_true.size
+        if y_true.size == 0:
+            continue
+        r2 = np.nan if y_true.size < 2 else r2_score(y_true, y_pred)
+
+        feat_matrix = np.asarray(site_features[site]) # shape: (valid_months, 17)
+        mean_feats = np.mean(feat_matrix, axis=0)     # shape: (17,)
+
+        row_dict = {
+            'site': site,
+            'R2': r2,
+            'n_samples': int(y_true.size),
+            'mean_gt': float(np.mean(y_true))
+        }
+
+        for i, feat_name in enumerate(driver_names):
+            row_dict[feat_name] = mean_feats[i]
+        rows.append(row_dict)
+
+    print(f"{len(site_trues)} Sites with less than 2 valid samples (cannot compute R2): {len(less_than_two_sites)}")
+    df = pd.DataFrame(rows).dropna(subset=['R2'])
+    if df.empty:
+        print('No valid sites for scatter analysis.')
+        return df
+
+    df['R2_clipped'] = df['R2'].clip(lower=r2_floor, upper=r2_ceiling)
+    print(f"R2 raw min: {df['R2'].min():.2f}, max: {df['R2'].max():.2f}")
+    print(f"R2 clipped min: {df['R2_clipped'].min():.2f}, max: {df['R2_clipped'].max():.2f}")
+
+    conditions = [
+        (df['R2'] > 0),
+        (df['R2'] <= 0) & (df['R2'] > -10),
+        (df['R2'] <= -10)
+    ]
+    choices = ['R2 > 0 (Good)', '-10 < R2 <= 0 (Poor)', 'R2 <= -10 (Terrible)']
+    df['R2_Group'] = np.select(conditions, choices, default='Unknown')
+
+    # draw_scatter_and_box(df, model_str)
+    draw_feature_pattern_analysis(df, model_str, driver_names)
+
+    return df
+
+
+def draw_scatter_and_box(df: pd.DataFrame, model_str: str):
+    fig, ax = plt.subplots(figsize=(10, 6))
+    # ax.scatter(df['R2_clipped'], df['n_samples'], s=40, alpha=0.75, edgecolors='black', linewidth=0.3)
+    # ax.set_xlabel('R2 (clipped)', fontsize=14, fontweight='bold')
+    ax.scatter(df['R2'], df['n_samples'], s=40, alpha=0.75, edgecolors='black', linewidth=0.3)
+    ax.set_xlabel('R2', fontsize=14, fontweight='bold')
+    ax.set_xscale('symlog', linthresh=0.1)
+    ax.set_ylabel('Valid months per site', fontsize=14, fontweight='bold')
+    # ax.set_xlim(r2_floor, r2_ceiling)
+    ax.axvline(0, color='gray', linestyle='--', linewidth=1, alpha=0.6)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f'figure/r2_vs_samples_{model_str}.pdf', dpi=300)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    # ax.scatter(df['R2_clipped'], df['mean_gt'], s=40, alpha=0.75, edgecolors='black', linewidth=0.3)
+    # ax.set_xlabel('R2 (clipped)', fontsize=14, fontweight='bold')
+    ax.scatter(df['R2'], df['mean_gt'], s=40, alpha=0.75, edgecolors='black', linewidth=0.3)
+    ax.set_xlabel('R2', fontsize=14, fontweight='bold')
+    ax.set_xscale('symlog', linthresh=0.1)
+    ax.set_ylabel('Mean ground truth per site', fontsize=14, fontweight='bold')
+    # ax.set_xlim(r2_floor, r2_ceiling)
+    ax.axvline(0, color='gray', linestyle='--', linewidth=1, alpha=0.6)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f'figure/r2_vs_mean_gt_{model_str}.pdf', dpi=300)
+    plt.close(fig)
+
+    conditions = [
+        (df['R2'] > 0),
+        (df['R2'] <= 0) & (df['R2'] > -10),
+        (df['R2'] <= -10)
+    ]
+
+    choices = ['R2 > 0 (Good)', '-10 < R2 <= 0 (Poor)', 'R2 <= -10 (Terrible)']
+    df['R2_Group'] = np.select(conditions, choices, default='Unknown')
+
+    import seaborn as sns
+    plt.figure(figsize=(10, 6))
+    sns.boxplot(x='R2_Group', y='n_samples', data=df, order=choices)
+    plt.title('Distribution of Valid Months across R2 Groups')
+    plt.savefig(f'figure/r2_box_valid_months_{model_str}.pdf', dpi=300)
+
+    plt.figure(figsize=(10, 6))
+    sns.boxplot(x='R2_Group', y='mean_gt', data=df, order=choices)
+    plt.title('Distribution of Mean Ground Truth across R2 Groups')
+    plt.savefig(f'figure/r2_box_mean_gt_{model_str}.pdf', dpi=300)
+
+def draw_feature_pattern_analysis(df: pd.DataFrame, model_str: str, driver_names: list):
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+    import seaborn as sns
+    import os
+    
+    os.makedirs('figure/features_analysis', exist_ok=True)
+    
+    print("\n--- Starting Feature Pattern Visualization ---")
+    
+    # ---------------------------------------------------------
+    # 任务 A：绘制 R2 <= -10 的极差站点世界地图
+    # ---------------------------------------------------------
+    terrible_df = df[df['R2'] <= -10].copy()
+    if not terrible_df.empty:
+        try:
+            terrible_df[['lat', 'lon']] = terrible_df['site'].str.split('_', expand=True).astype(float)
+            
+            fig = plt.figure(figsize=(12, 6))
+            ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+            
+            ax.add_feature(cfeature.COASTLINE, linewidth=0.8, edgecolor='dimgray')
+            ax.add_feature(cfeature.BORDERS, linewidth=0.5, linestyle=':', edgecolor='gray')
+            ax.add_feature(cfeature.LAND, facecolor='whitesmoke')
+            ax.add_feature(cfeature.OCEAN, facecolor='aliceblue')
+            
+            ax.scatter(terrible_df['lon'], terrible_df['lat'],
+                       color='red', marker='o', s=25, alpha=0.8,
+                       label=f'Sites ($R^2 <= -10$) (Count: {len(terrible_df)})',
+                       edgecolors='black', linewidth=0.5,
+                       transform=ccrs.PlateCarree(), zorder=5)
+            
+            plt.title(f'Geographic Distribution of R2<-10 Sites', fontsize=16, pad=15, fontweight='bold')
+            plt.legend(loc='lower left', fontsize=12)
+            plt.tight_layout()
+            plt.savefig(f'figure/features_analysis/map_-10_R2_sites_{model_str}.pdf', dpi=300)
+            plt.close(fig)
+            print(f"Generated Map: Terrible sites geographical distribution.")
+        except Exception as e:
+            print(f"Could not parse lat/lon from site name to draw map. Check your site naming format. Error: {e}")
+    else:
+        print("No terrible sites found (R2 <= -10) to plot on map.")
+
+    # ---------------------------------------------------------
+    # 任务 B：为 17 个 Feature 批量绘制 Box 分布图
+    # ---------------------------------------------------------
+    choices = ['R2 > 0 (Good)', '-10 < R2 <= 0 (Poor)', 'R2 <= -10 (Terrible)']
+    
+    print(f"Generating {len(driver_names)} feature boxplots...")
+    for feature in driver_names:
+        fig, ax = plt.subplots(figsize=(10, 6))
+        
+        sns.boxplot(x='R2_Group', y=feature, data=df, order=choices, ax=ax, hue='R2_Group', legend=False,palette='Set2')
+        
+        ax.set_title(f'Distribution of [{feature}] across $R^2$ Groups', fontsize=16, fontweight='bold')
+        ax.set_ylabel(f'Mean {feature} (Original Scale)', fontsize=14, fontweight='bold')
+        ax.set_xlabel('Model Performance ($R^2$ Group)', fontsize=14, fontweight='bold')
+        ax.grid(True, alpha=0.3, axis='y')
+        
+        plt.tight_layout()
+        
+        safe_fname = feature.replace(" ", "_").replace("/", "_")
+        plt.savefig(f'figure/features_analysis/boxplot_{safe_fname}_{model_str}.pdf', dpi=300)
+        plt.close(fig)
+
+
+        fig, ax = plt.subplots(figsize=(10, 6))
+        # ax.scatter(df['R2_clipped'], df['mean_gt'], s=40, alpha=0.75, edgecolors='black', linewidth=0.3)
+        # ax.set_xlabel('R2 (clipped)', fontsize=14, fontweight='bold')
+        ax.scatter(df['R2'], df[feature], s=30, alpha=0.75, edgecolors='black', linewidth=0.3)
+        ax.set_xlabel('R2', fontsize=14, fontweight='bold')
+        ax.set_xscale('symlog', linthresh=0.1)
+        ax.set_ylabel(f'Mean {feature} per site', fontsize=14, fontweight='bold')
+        # ax.set_xlim(r2_floor, r2_ceiling)
+        ax.axvline(0, color='gray', linestyle='--', linewidth=1, alpha=0.6)
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(f'figure/features_analysis/scatter_{safe_fname}_{model_str}.pdf', dpi=300)
+        plt.close(fig)
+        
+    print("Finished generating all feature boxplots. Check 'figure/features_analysis/' directory.")
+
 def main():
     if args.dataset == "chamber":
         # draw_all_chamber_plots(["LSTM", 'lstm_alphaearth'])
         # draw_summary_and_map()
         # plot_individual_sites_timeseries()
-        draw_spatial_map('lstm_alphaearth')
+        # draw_spatial_map('lstm_alphaearth')
+        draw_r2_scatter_analysis('lstm_alphaearth')
 main()
