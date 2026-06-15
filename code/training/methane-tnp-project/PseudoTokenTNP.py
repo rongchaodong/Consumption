@@ -8,6 +8,7 @@ import math
 import torch.distributions as td
 import torch.nn.functional as F
 from utils import SwinAttentionLayer
+from torchdiffeq import odeint
 
 class MLP(nn.Module):
     def __init__(self, in_dim, out_dim, hidden_dim=128, layers=2, dropout: float = 0.0):
@@ -760,8 +761,27 @@ class TemporalGridGRU(nn.Module):
         z_out = self.norm(z_grid_flat + out)
         return z_out, h_new
 
+class SimpleODE(nn.Module):
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model*2, d_model),
+            nn.Tanh(),
+            nn.Linear(d_model, d_model),
+        )
+        self.current_context = None # is should be the current context of encoded environmental Z, where temperature is set into one value, e.g., real temp or real temp + 10 degree. we use this to learn the learning rate of the Q10
+
+    def forward(self, t: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        # Z is the historial states over time, which is the previous step's output. We concatenate it with the current context to learn the change rate of Z.
+        if self.current_context is None:
+            raise ValueError("Current context is not set for ODE. Please set it before calling forward.")
+        concat_z = torch.cat((z, self.current_context), dim=-1)
+        dz_dt = self.net(concat_z)
+        return dz_dt
+
+
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False, enable_ode=True):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -826,6 +846,10 @@ class PseudoTokenTNP(nn.Module):
         self.q10_decider = 12 # lat, lon, static features
         self.q10_generator = MLP(self.q10_decider, 1, hidden_dim=d_model, layers=2, dropout=dropout)
 
+        self.enable_ode = enable_ode
+        if self.enable_ode:
+            self.ode_func = SimpleODE(d_model)
+
     def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None, xc_grid_up10=None, xc_off_up10=None, z_prev=None):
         yc_off, yt = preprocess_observations(xt, yc_off)
         
@@ -883,12 +907,27 @@ class PseudoTokenTNP(nn.Module):
             q10_grid = self.q10_generator(xc_grid[:, :, :, 1:13])  # (B, 32, 64, 1)
             q10_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_grid)
 
-            dz_dt_temp = zc_grid - z_prev
-            dz_dt_temp_up10 = zc_grid_up10 - z_prev
+            if self.enable_ode:
+                self.ode_func.current_context = zc_grid
+                dz_dt_temp = self.ode_func(t = 0.0, z = z_prev)
 
-            q10_loss = torch.nn.functional.mse_loss(dz_dt_temp_up10, dz_dt_temp * q10_diagonal)
+                self.ode_func.current_context = zc_grid_up10
+                dz_dt_temp_up10 = self.ode_func(t = 0.0, z = z_prev)
+
+                q10_loss = torch.nn.functional.mse_loss(dz_dt_temp_up10, dz_dt_temp * q10_diagonal)
+            else:
+                dz_dt_temp = zc_grid - z_prev
+                dz_dt_temp_up10 = zc_grid_up10 - z_prev
+
+                q10_loss = torch.nn.functional.mse_loss(dz_dt_temp_up10, dz_dt_temp * q10_diagonal)
 
 
+        if self.enable_ode and z_prev is not None:
+            self.ode_func.context = zc_grid
+            t_span = torch.tensor([0.0, 1.0], device=zc_grid.device)
+            zc_grid_ode = odeint(self.ode_func, z_prev, t_span, method='rk4')[-1]
+            # it should be the same residual solution in theratically continous time, so I remove residual connection here 
+            zc_grid = zc_grid_ode
         # transformer encoder: do the MHSA magic
         zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
         for layer in self.MHSA_encoder:

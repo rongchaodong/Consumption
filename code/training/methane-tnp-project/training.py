@@ -528,7 +528,7 @@ if __name__ == "__main__":
         else:
             rmses = []
             r2s = []
-            for fold in range(2, 5):
+            for fold in range(5):
                 logger.info(f"Starting fold {fold+1} for spatial scenario")
                 rmse, r2 = train(logger=logger, scenario=scenario, with_env=env_flag, fold=fold, use_temporal=args.use_temporal)
                 rmses.append(rmse)
