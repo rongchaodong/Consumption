@@ -16,6 +16,8 @@ parser.add_argument("--use_temporal", action="store_true", help="Enable temporal
 parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
 parser.add_argument("--driver", action="store_true", help="Whether to include driver consistency loss in TNP")
 parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
+parser.add_argument("--q10", action="store_true", help="Whether to include a Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
 args = parser.parse_args()
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
@@ -27,7 +29,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     # Data
     samples_per_epoch = 128 if use_temporal else 256
-    batch_size = 2  
+    batch_size = 1  
 
     # Model
     if with_env == 'with_vars':
@@ -119,6 +121,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         use_temporal=use_temporal,
         driver_aware_search=args.driver,
         top_k=args.topk,
+        top_k_neighbor=args.neighbor_k,
+        q10_constraint=args.q10
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -185,6 +189,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
         
         xc_grid = xg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
         yc_grid = yg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
+        xc_grid_up10 = xc_grid.clone()
+        xc_grid_up10[..., 17] += 10 / gen.tem_x_std[17]
 
         cx_month_all = gen.chamber_x[valid_sids_for_year, month, :]
         cy_month_all = gen.chamber_y[valid_sids_for_year, month]
@@ -202,7 +208,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
                 'yc_off': torch.zeros(batch_size, 0, 1, device=device),
                 'xt': torch.zeros(batch_size, 0, d_x_feat, device=device),
                 'yt': torch.zeros(batch_size, 0, 1, device=device),
-                'vt': torch.zeros(batch_size, 0, dtype=torch.bool, device=device)
+                'vt': torch.zeros(batch_size, 0, dtype=torch.bool, device=device),
+                'xc_grid_up10': xc_grid_up10, 'xc_off_up10': torch.zeros(batch_size, 0, d_x_feat, device=device)
             })
             continue
 
@@ -234,6 +241,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
             
             batch_vt.append(torch.ones(n_target, dtype=torch.bool)) 
 
+        xc_off_up10 = torch.stack(batch_xc_off).clone().to(device)
+        xc_off_up10[..., 17] += 10 / gen.chamber_x_std[17]
         months_data.append({
             'xc_grid': xc_grid,
             'yc_grid': yc_grid,
@@ -242,6 +251,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
             'xt': torch.stack(batch_xt).to(device),
             'yt': torch.stack(batch_yt).to(device),
             'vt': torch.stack(batch_vt).to(device),
+            'xc_grid_up10': xc_grid_up10,
+            'xc_off_up10': xc_off_up10
         })
 
     return months_data
@@ -389,6 +400,8 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
             optimizer.zero_grad()
 
             h = None # initial hidden state for each year
+            z_current = None # initial latent embedding for each year (for potential Q10 constraint)
+            q10_loss = torch.tensor(0.0, device=device) # initialize Q10 loss for this batch
             total_nll = torch.tensor(0.0, device=device)
             total_valid = 0
 
@@ -397,11 +410,14 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
 
                 has_valid_targets = md['vt'].any()
                 with torch.amp.autocast('cuda'):
-                    dist, driver_dist, methane_from_drivers, h = \
+                    if z_current is not None:
+                        z_current = z_current.detach()  # Detach to prevent gradients from flowing back through time indefinitely
+                    dist, driver_dist, methane_from_drivers, h, z_current, q10_loss = \
                         model.forward_single_month(
                             md['xc_grid'], md['yc_grid'],
                             md['xc_off'], md['yc_off'],
                             md['xt'], h_prev=h,
+                            xc_grid_up10=md['xc_grid_up10'], xc_off_up10=md['xc_off_up10'], z_prev=z_current
                         )
 
                     # --- NLL loss, masked over valid targets ---
@@ -409,6 +425,11 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                     valid_mask = md['vt'].unsqueeze(-1).expand_as(log_probs)
                     n_valid = valid_mask.sum().clamp(min=1)
                     month_nll = -(log_probs * valid_mask).sum() / n_valid
+
+                    if args.q10 and q10_loss is not None:
+                        q10_loss = 0.1 * q10_loss  # weight for Q10 loss
+                        month_nll = month_nll + q10_loss 
+
 
                     if driver_dist is not None:
                         # ---Add driver loss ---
@@ -460,12 +481,14 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
             print(
                 f"Epoch {epoch:4d}/{num_epochs} | "
                 f"NLL: {avg_loss:.4f} | "
+                f"q10_loss: {q10_loss:.4f} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
         logger.info(
             f"Epoch {epoch:4d}/{num_epochs} | "
             f"NLL: {avg_loss:.4f} | "
+            f"q10_loss: {q10_loss:.4f} | "
             f"Time: {elapsed:.1f}s | "
             f"Batches: {epoch_batches}"
         )
@@ -505,7 +528,7 @@ if __name__ == "__main__":
         else:
             rmses = []
             r2s = []
-            for fold in range(5):
+            for fold in range(2, 5):
                 logger.info(f"Starting fold {fold+1} for spatial scenario")
                 rmse, r2 = train(logger=logger, scenario=scenario, with_env=env_flag, fold=fold, use_temporal=args.use_temporal)
                 rmses.append(rmse)

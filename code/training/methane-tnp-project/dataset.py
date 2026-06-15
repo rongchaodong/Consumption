@@ -28,6 +28,8 @@ class OOTGBatch:
     grid_mask: torch.Tensor  # (B, N_lat, N_lon) — True = valid land point
     vc: torch.Tensor   # (B, max_Nc) context valid mask
     vt: torch.Tensor   # (B, max_Nt) target valid mask
+    xc_grid_up10: torch.Tensor  # (B, N_lat, N_lon) temperature +10 degrees
+    xc_off_up10: torch.Tensor  # (B, max_Nc) temperature +10 degrees for station data
 
 @dataclass
 class normalization_stats:
@@ -469,6 +471,11 @@ class MethaneTNPDataGenerator(IterableDataset):
         vc = self._pad_mask_and_stack(vc_list, xc.shape[1])
         vt = self._pad_mask_and_stack(vt_list, xt.shape[1])
 
+        xc_grid_up10 = xc_grid.clone()
+        xc_grid_up10[:, :, :, 17] += 10 / self.tem_x_std[17]  # raise 10 degrees for the temperature variable (index 17 in original tem_x)
+        xc_off_up10 = xc.clone()
+        xc_off_up10[:, :, 17] += 10 / self.chamber_x_std[17]
+
         return OOTGBatch(
             x=x,
             y=y,
@@ -481,6 +488,8 @@ class MethaneTNPDataGenerator(IterableDataset):
             grid_mask=grid_mask,
             vc=vc,
             vt=vt,
+            xc_grid_up10=xc_grid_up10,
+            xc_off_up10=xc_off_up10,
         )
 
     def get_normalization_stats(self) -> normalization_stats:
