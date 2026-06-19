@@ -881,12 +881,16 @@ class PseudoTokenTNP(nn.Module):
         xc_grid, zc_grid = self.grid_encoder(xc_off, zc, xc_grid, zc_grid)
 
         if self.use_temporal:
-            zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
-            zc_grid_flat, h_new = self.temporal_gru(zc_grid_flat, h_prev)
-            zc_grid = unflatten_fn(zc_grid_flat)
+            h_new = None
+            if z_prev is None:
+                z_prev = torch.zeros_like(zc_grid)
+            if not self.enable_ode:
+                zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
+                zc_grid_flat, h_new = self.temporal_gru(zc_grid_flat, h_prev)
+                zc_grid = unflatten_fn(zc_grid_flat)
 
         q10_loss = 0.0
-        z_current = zc_grid
+        # z_current = zc_grid
         if self.q10_constraint and xc_grid_up10 is not None and xc_off_up10 is not None and z_prev is not None:
             xc_grid_up10_encoded = self.x_encoder(xc_grid_up10)
             xc_off_up10_encoded = self.x_encoder(xc_off_up10)
@@ -900,9 +904,10 @@ class PseudoTokenTNP(nn.Module):
             _, zc_grid_up10 = self.grid_encoder(xc_off_up10, zc_up10, xc_grid_up10, zc_grid_up10)
 
             if self.use_temporal:
-                zc_grid_up10_flat, _ = flatten_grid(zc_grid_up10)
-                zc_grid_up10_flat, _ = self.temporal_gru(zc_grid_up10_flat, h_prev)
-                zc_grid_up10 = unflatten_fn(zc_grid_up10_flat) # z_t(T+10)
+                if not self.enable_ode:
+                    zc_grid_up10_flat, _ = flatten_grid(zc_grid_up10)
+                    zc_grid_up10_flat, _ = self.temporal_gru(zc_grid_up10_flat, h_prev)
+                    zc_grid_up10 = unflatten_fn(zc_grid_up10_flat) # z_t(T+10)
             
             q10_grid = self.q10_generator(xc_grid[:, :, :, 1:13])  # (B, 32, 64, 1)
             q10_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_grid)
@@ -928,6 +933,7 @@ class PseudoTokenTNP(nn.Module):
             zc_grid_ode = odeint(self.ode_func, z_prev, t_span, method='rk4')[-1]
             # it should be the same residual solution in theratically continous time, so I remove residual connection here 
             zc_grid = zc_grid_ode
+        z_current = zc_grid
         # transformer encoder: do the MHSA magic
         zc_grid_flat, unflatten_fn = flatten_grid(zc_grid)
         for layer in self.MHSA_encoder:
