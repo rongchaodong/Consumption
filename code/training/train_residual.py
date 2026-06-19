@@ -19,7 +19,7 @@ config = Config()
 criterion = nn.MSELoss()
 
 parser = argparse.ArgumentParser(description="training base model for methane dataset")
-parser.add_argument("--epoch", type=int, default=50, help="Training epoches")
+parser.add_argument("--epoch", type=int, default=80, help="Training epoches")
 parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 parser.add_argument("--dataset", type=str, default="TEM", help="Dataset selection: TEM or MeMo")
 parser.add_argument("--task", type=str, default="temporal", help="Task selection for chamber dataset: temporal or spatial")
@@ -47,7 +47,7 @@ residual_model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.de
 # total_params = sum(p.numel() for p in model.parameters())
 # print(f"Model {args.model} has: {total_params} parameters.")
 
-def train_baseline_model(epoches: int, train_dataloader: DataLoader, test_dataloader: DataLoader = None, fold: int = 0):
+def train_baseline_model(epoches: int, train_dataloader: DataLoader, test_dataloader: DataLoader = None, fold: int = 0, y_mean=None, y_std=None):
     
     model = base_model
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -111,9 +111,12 @@ def train_baseline_model(epoches: int, train_dataloader: DataLoader, test_datalo
             batch_y = batch_y.to(config.device).squeeze(-1)
             
             _, pred = model(batch_X)
+
+            batch_y = (batch_y.cpu().numpy() * y_std) + y_mean
+            pred = (pred.cpu().numpy() * y_std) + y_mean
             
-            all_predictions.append(pred.cpu().numpy().reshape(-1))
-            all_targets.append(batch_y.cpu().numpy().reshape(-1))
+            all_predictions.append(pred.reshape(-1))
+            all_targets.append(batch_y.reshape(-1))
         all_predictions = np.concatenate(all_predictions, axis=0)
         all_targets = np.concatenate(all_targets, axis=0)
         mask = ~np.isnan(all_targets)
@@ -253,13 +256,16 @@ def train_residual_model(epoches: int, train_dataloader: DataLoader, test_datalo
     if fold > 0:
         torch.save(record_param, f'../model_save/alpha/{args.dataset}_{args.task}_residual_fold{fold}.pth')
         logger.info(f"residual model saved at epoch {epoch} with training loss = {avg_train_loss:.6f} for fold {fold}")
+    elif args.task == 'all':
+        torch.save(record_param, f'../model_save/alpha/{args.dataset}_{args.task}_norm_allneg.pth')
+        logger.info(f"residual model saved at epoch {epoch} with training loss = {avg_train_loss:.6f}")
     else:
         torch.save(record_param, f'../model_save/alpha/{args.dataset}_{args.task}_residual.pth')
         logger.info(f"residual model saved at epoch {epoch} with training loss = {avg_train_loss:.6f}")
     return model
 
 
-def evaluate_on_test(base_model_eval: nn.Module, residual_model_eval: nn.Module, test_dataloader: DataLoader):
+def evaluate_on_test(base_model_eval: nn.Module, residual_model_eval: nn.Module, test_dataloader: DataLoader, y_mean, y_std):
     """Evaluate both models on test set and compute combined metrics."""
     
     base_model_eval.eval()
@@ -282,10 +288,13 @@ def evaluate_on_test(base_model_eval: nn.Module, residual_model_eval: nn.Module,
             
             # Get residual model predictions using concatenated features
             _, residual_pred = residual_model_eval(batch_X, pixel_emb, all_years_embs, flag)
-            
+
+            batch_y = (batch_y.cpu().numpy() * y_std) + y_mean
+            residual_pred = (residual_pred.cpu().numpy() * y_std) + y_mean
+
             # all_base_predictions.append(base_pred.cpu().numpy().reshape(-1))
-            all_residual_predictions.append(residual_pred.cpu().numpy().reshape(-1))
-            all_targets.append(batch_y.cpu().numpy().reshape(-1))
+            all_residual_predictions.append(residual_pred.reshape(-1))
+            all_targets.append(batch_y.reshape(-1))
     
     # all_base_predictions = np.concatenate(all_base_predictions, axis=0)
     all_residual_predictions = np.concatenate(all_residual_predictions, axis=0)
@@ -312,7 +321,7 @@ def main():
             test_dataset.std_vals = train_dataset.std_vals
             test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
             
-            train_baseline_model(args.epoch, train_dataloader, test_dataloader)
+            train_baseline_model(args.epoch, train_dataloader, test_dataloader, y_mean=train_dataset.y_mean, y_std=train_dataset.y_std)
             
         elif args.task == "spatial":
             all_fold_metrics = []
@@ -339,6 +348,15 @@ def main():
             avg_r2 = np.mean([m[1] for m in all_fold_metrics])
             logger.info(f"Average across 5 folds | RMSE: {avg_rmse:.4f}, R2: {avg_r2:.4f}")
             print(f"Average across 5 folds | RMSE: {avg_rmse:.4f}, R2: {avg_r2:.4f}")
+        elif args.task == "all":
+            train_dataset = ChamberAllDataset(config, mode='train', task_type='all')
+            train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
+            test_dataset = train_dataset
+            test_dataset.mean_vals = train_dataset.mean_vals
+            test_dataset.std_vals = train_dataset.std_vals
+            test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
+            
+            train_baseline_model(args.epoch, train_dataloader, test_dataloader, y_mean=train_dataset.y_mean, y_std=train_dataset.y_std)
         exit(0)
     if args.dataset == "chamber":
 
@@ -417,5 +435,27 @@ def main():
             avg_r2 = np.mean([m[1] for m in all_fold_metrics])
             logger.info(f"Average across 5 folds | Best RMSE: {avg_rmse:.4f}, Best R2: {avg_r2:.4f}")
             print(f"Average across 5 folds | Best RMSE: {avg_rmse:.4f}, Best R2: {avg_r2:.4f}")
+        elif args.task == "all":
+            train_dataset = ChamberAllDataset(config, mode='train', task_type='all')
+            train_dataloader = DataLoader(train_dataset, batch_size=4, shuffle=True)
+            test_dataset = train_dataset
+            test_dataset.mean_vals = train_dataset.mean_vals
+            test_dataset.std_vals = train_dataset.std_vals
+            test_dataloader = DataLoader(test_dataset, batch_size=4, shuffle=False)
+            
+            
+            # Step 2: Train residual model with base model frozen
+            logger.info("=" * 50)
+            logger.info("Starting Residual Model Training")
+            logger.info("=" * 50)
+            train_residual_model(args.epoch, train_dataloader, test_dataloader)
+            
+            # Step 3: Evaluate combined model on test set
+            logger.info("=" * 50)
+            logger.info("Evaluating Combined Model on Test Set")
+            logger.info("=" * 50)
+            best_rmse, best_r2 = evaluate_on_test(base_model, residual_model, test_dataloader, train_dataset.y_mean, train_dataset.y_std)
+            logger.info(f"temporal Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
+            print(f"temporal Best RMSE: {best_rmse:.4f}, Best R2: {best_r2:.4f}")
 if __name__ == "__main__":
     main()

@@ -676,7 +676,16 @@ class ChamberAllDataset(Dataset):
             site: np.mean(embs, axis=0) for site, embs in site_embs.items()
         }
         
-        if task_type == 'temporal':
+        if task_type == 'all':
+            x_train = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
+            y_train = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
+            x_test = torch.tensor(np.load(f'{data_dir}test_data_x.npy'), dtype=torch.float32)
+            y_test = torch.tensor(np.load(f'{data_dir}test_data_y.npy'), dtype=torch.float32)
+            
+            self.x_data = torch.cat([x_train, x_test], dim=0)
+            self.y_data = torch.cat([y_train, y_test], dim=0)
+            self.y_data = torch.where(self.y_data <= 0, self.y_data, float('nan'))
+        elif task_type == 'temporal':
             if mode == 'train':
                 self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
                 self.y_data = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
@@ -727,6 +736,8 @@ class ChamberAllDataset(Dataset):
         
         self.y_mean = np.nanmean(self.y_data, axis=0)
         self.y_std = np.nanstd(self.y_data, axis=0)
+        print("y mean vals:", self.y_mean)
+        print("y std vals:", self.y_std)
         
         if mode == 'train':
             self.mean_vals = np.nanmean(self.x_data, axis=(0, 1))
@@ -838,5 +849,40 @@ class ChamberAllDataset(Dataset):
         x_normalized = (x_raw - self.mean_vals) / self.std_vals
         # x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
         x_features = x_normalized[:, 3:]
+
+        y_normalized = (y_raw - self.y_mean) / self.y_std
         
-        return x_features, pixel_embs, all_years_embs, flag, y_raw
+        return x_features, pixel_embs, all_years_embs, flag, y_normalized
+
+
+class HalfDegreeExtrapolation(Dataset):
+    # for spatial extrapolation only, only do the inference using trained model
+    def __init__(self, config, year):
+        self.config = config
+        self.year = year
+
+        data_dir = '../../data_processed/spatial_0.5deg/'
+        self.x_data = torch.tensor(np.load(f'{data_dir}input_alphaearth_{self.year}.npy'), dtype=torch.float32)
+
+        self.x_mean = None
+        self.x_std = None
+        
+        print(f"Loaded extrapolation dataset with {len(self.x_data)} grid points.")
+
+    def __len__(self):
+        return len(self.x_data)
+
+    def __getitem__(self, idx):
+        assert self.x_mean is not None and self.x_std is not None, "Normalization stats not set. Please set mean/std first."
+        x_raw = self.x_data[idx]
+        x_features = x_raw[:, :20]  #
+        x_alphaearth = x_raw[:, 20:]  # [64]
+        # print(x_alphaearth.shape)
+        # exit()
+
+        pixel_embs = x_alphaearth[0].unsqueeze(0).expand(9, -1)  # [9, 64], same alphaearth for all pixels since 0.5deg is much coarser
+        x_normalized = (x_features - self.x_mean) / self.x_std
+        
+        all_years_embs = torch.zeros((8, 9, 64), dtype=torch.float32)  # not used in extrapolation
+        flag = torch.tensor(False, dtype=torch.bool)  # not used in extrapolation
+        return x_normalized[:, 3:], pixel_embs, all_years_embs, flag
