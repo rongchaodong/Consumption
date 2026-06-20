@@ -324,12 +324,14 @@ def predict_all_stations(model, gen, train_gen, device,
             tx_all, ty_all, target_valid_mask = get_target_cache(month)
 
             xt = tx_all[sid:sid + 1].unsqueeze(0).to(device)
+            xt_up10 = xt.clone()
+            xt_up10[..., 17] += 10 / gen.chamber_x_std[17]
             yt_true_norm = ty_all[sid].item()
             is_valid = bool(target_valid_mask[sid].item())
 
             with torch.no_grad():
                 if use_temporal:
-                    dist, driver_dist, methane_from_driver, h, z_current, q10_loss = model.forward_single_month(xc_grid, yc_grid, xc_off, yc_off, xt, h, xc_grid_up10, xc_off_up10, z_current)
+                    dist, driver_dist, methane_from_driver, h, z_current, q10_loss = model.forward_single_month(xc_grid, yc_grid, xc_off, yc_off, xt, h, xc_grid_up10, xc_off_up10, z_current, xt_up10)
                 else:
                     dist, driver_dist, methane_from_driver = model(xc_grid, yc_grid, xc_off, yc_off, xt)
 

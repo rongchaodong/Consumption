@@ -781,7 +781,7 @@ class SimpleODE(nn.Module):
 
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False, enable_ode=True):
+    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False, enable_ode=True, target_q10_contraint=False):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -791,6 +791,7 @@ class PseudoTokenTNP(nn.Module):
         shift_size = window_size // 2
         self.x_encoder_dropout = nn.Dropout(dropout)
         self.q10_constraint = q10_constraint
+        self.target_q10_contraint = target_q10_contraint
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
@@ -850,7 +851,7 @@ class PseudoTokenTNP(nn.Module):
         if self.enable_ode:
             self.ode_func = SimpleODE(d_model)
 
-    def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None, xc_grid_up10=None, xc_off_up10=None, z_prev=None):
+    def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None, xc_grid_up10=None, xc_off_up10=None, z_prev=None, xt_up10=None):
         yc_off, yt = preprocess_observations(xt, yc_off)
         
         # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
@@ -889,7 +890,7 @@ class PseudoTokenTNP(nn.Module):
                 zc_grid_flat, h_new = self.temporal_gru(zc_grid_flat, h_prev)
                 zc_grid = unflatten_fn(zc_grid_flat)
 
-        q10_loss = 0.0
+        q10_loss = zc_grid.new_tensor(0.0)
         # z_current = zc_grid
         if self.q10_constraint and xc_grid_up10 is not None and xc_off_up10 is not None and z_prev is not None:
             xc_grid_up10_encoded = self.x_encoder(xc_grid_up10)
@@ -928,7 +929,7 @@ class PseudoTokenTNP(nn.Module):
 
 
         if self.enable_ode and z_prev is not None:
-            self.ode_func.context = zc_grid
+            self.ode_func.current_context = zc_grid
             t_span = torch.tensor([0.0, 1.0], device=zc_grid.device)
             zc_grid_ode = odeint(self.ode_func, z_prev, t_span, method='rk4')[-1]
             # it should be the same residual solution in theratically continous time, so I remove residual connection here 
@@ -942,6 +943,27 @@ class PseudoTokenTNP(nn.Module):
 
         # decode to target locations
         zt = self.decoder(xc_grid, zc_grid, xt, zt)
+        if self.target_q10_contraint and xt_up10 is not None and xt.shape[1] > 0:
+            xt_up10_encoded = self.x_encoder(xt_up10)
+            if self.use_spatiotemporal_embedding:
+                xt_up10_encoded = self.x_encoder_dropout(xt_up10_encoded)
+            zt_up10 = torch.cat((xt_up10_encoded, yt_encoded), dim=-1)
+            zt_up10 = self.xy_encoder(zt_up10)
+
+            zt_up10 = self.decoder(xc_grid, zc_grid, xt_up10, zt_up10) # counterfactual prediction at T+10
+
+            q10_target = self.q10_generator(xt[:, :, 1:13])  # (B, Nt, 1)
+            q10_target_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_target)
+
+            # compute the changing rate
+            # print("zt shape:", zt.shape)
+            # print("z_prev shape:", zt_prev.shape)
+            # dz_dt_temp = zt - zt_prev
+            # dz_dt_temp_up10 = zt_up10 - zt_prev
+
+            q10_loss = torch.nn.functional.mse_loss(zt_up10, zt * q10_target_diagonal)
+
+
         distribution = self.likehood(self.output_head(zt))
 
         if self.use_driver_consistency:

@@ -18,6 +18,7 @@ parser.add_argument("--driver", action="store_true", help="Whether to include dr
 parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10", action="store_true", help="Whether to include a Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--q10_target", action="store_true", help="Whether to include a Q10 constraint on the target predictions in TNP (only applies to PseudoTokenTNP)")
 args = parser.parse_args()
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
@@ -29,7 +30,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     # Data
     samples_per_epoch = 128 if use_temporal else 256
-    batch_size = 1  
+    batch_size = 2  
 
     # Model
     if with_env == 'with_vars':
@@ -122,7 +123,9 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         driver_aware_search=args.driver,
         top_k=args.topk,
         top_k_neighbor=args.neighbor_k,
-        q10_constraint=args.q10
+        q10_constraint=args.q10,
+        target_q10_contraint=args.q10_target,
+        enable_ode=True,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -209,7 +212,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
                 'xt': torch.zeros(batch_size, 0, d_x_feat, device=device),
                 'yt': torch.zeros(batch_size, 0, 1, device=device),
                 'vt': torch.zeros(batch_size, 0, dtype=torch.bool, device=device),
-                'xc_grid_up10': xc_grid_up10, 'xc_off_up10': torch.zeros(batch_size, 0, d_x_feat, device=device)
+                'xc_grid_up10': xc_grid_up10, 'xc_off_up10': torch.zeros(batch_size, 0, d_x_feat, device=device),
+                'xt_up10': torch.zeros(batch_size, 0, d_x_feat, device=device)
             })
             continue
 
@@ -243,6 +247,9 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
 
         xc_off_up10 = torch.stack(batch_xc_off).clone().to(device)
         xc_off_up10[..., 17] += 10 / gen.chamber_x_std[17]
+
+        xt_up10 = torch.stack(batch_xt).clone().to(device)
+        xt_up10[..., 17] += 10 / gen.chamber_x_std[17]
         months_data.append({
             'xc_grid': xc_grid,
             'yc_grid': yc_grid,
@@ -252,7 +259,8 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
             'yt': torch.stack(batch_yt).to(device),
             'vt': torch.stack(batch_vt).to(device),
             'xc_grid_up10': xc_grid_up10,
-            'xc_off_up10': xc_off_up10
+            'xc_off_up10': xc_off_up10,
+            'xt_up10': xt_up10,
         })
 
     return months_data
@@ -417,7 +425,8 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                             md['xc_grid'], md['yc_grid'],
                             md['xc_off'], md['yc_off'],
                             md['xt'], h_prev=h,
-                            xc_grid_up10=md['xc_grid_up10'], xc_off_up10=md['xc_off_up10'], z_prev=z_current
+                            xc_grid_up10=md['xc_grid_up10'], xc_off_up10=md['xc_off_up10'], z_prev=z_current,
+                            xt_up10=md['xt_up10'],
                         )
 
                     # --- NLL loss, masked over valid targets ---
@@ -426,7 +435,7 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                     n_valid = valid_mask.sum().clamp(min=1)
                     month_nll = -(log_probs * valid_mask).sum() / n_valid
 
-                    if args.q10 and q10_loss is not None:
+                    if (args.q10 or args.q10_target) and q10_loss is not None:
                         q10_loss = 0.1 * q10_loss  # weight for Q10 loss
                         month_nll = month_nll + q10_loss 
 
