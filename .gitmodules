@@ -1,3 +1,12 @@
 [submodule "code/training/methane-tnp-project/baseline/Time-Series-Library"]
 	path = code/training/methane-tnp-project/baseline/Time-Series-Library
 	url = git@github.com:thuml/Time-Series-Library.git
+[submodule "code/training/methane-tnp-project/baseline/DUET"]
+	path = code/training/methane-tnp-project/baseline/DUET
+	url = git@github.com:decisionintelligence/DUET.git
+[submodule "code/training/methane-tnp-project/baseline/ST-SSDL"]
+	path = code/training/methane-tnp-project/baseline/ST-SSDL
+	url = https://github.com/Jimmy-7664/ST-SSDL.git
+[submodule "code/training/methane-tnp-project/baseline/FlowMixer"]
+	path = code/training/methane-tnp-project/baseline/FlowMixer
+	url = https://github.com/FaresBMehouachi/FlowMixer.git

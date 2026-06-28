@@ -1,263 +1,72 @@
+import os
 import sys
-sys.path.append(f'Time-Series-Library/')
-sys.path.append(f'Time-Series-Library/layers/')
+import types
+
+_BASELINE_DIR = os.path.dirname(__file__)
+_TS_LIB_DIR = os.path.join(_BASELINE_DIR, "Time-Series-Library")
+_TS_LAYERS_DIR = os.path.join(_TS_LIB_DIR, "layers")
+_DUET_DIR = os.path.join(_BASELINE_DIR, "DUET")
+for _path in (_BASELINE_DIR, _DUET_DIR, _TS_LIB_DIR, _TS_LAYERS_DIR):
+    if _path in sys.path:
+        sys.path.remove(_path)
+    sys.path.insert(0, _path)
+
 import torch
 import torch.nn as nn
 from torch.nn.utils import weight_norm
 from typing import Tuple
-from Transformer_EncDec import Encoder, EncoderLayer
-from SelfAttention_Family import FullAttention, AttentionLayer
-from Embed import DataEmbedding_inverted, PatchEmbedding
-from layers.Pyraformer_EncDec import Encoder as Pyra_Encoder
+
+if "reformer_pytorch" not in sys.modules:
+    try:
+        import reformer_pytorch  # noqa: F401
+    except ModuleNotFoundError:
+        _reformer_stub = types.ModuleType("reformer_pytorch")
+
+        class _MissingLSHSelfAttention(nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                raise ModuleNotFoundError("reformer_pytorch is required for LSHSelfAttention")
+
+        _reformer_stub.LSHSelfAttention = _MissingLSHSelfAttention
+        sys.modules["reformer_pytorch"] = _reformer_stub
+
+_PROJECT_UTILS_MODULE = sys.modules.pop("utils", None)
+try:
+    from Transformer_EncDec import Encoder, EncoderLayer
+    from SelfAttention_Family import FullAttention, AttentionLayer
+    from Embed import DataEmbedding_inverted, PositionalEmbedding
+finally:
+    if _PROJECT_UTILS_MODULE is not None:
+        sys.modules["utils"] = _PROJECT_UTILS_MODULE
+    else:
+        sys.modules.pop("utils", None)
+from einops import rearrange
+import torch.nn.functional as F
 
 class LSTM(nn.Module):
-    def __init__(self, configs):
+    def __init__(self, input_size, hidden_size, num_layers, output_size):
         super(LSTM, self).__init__()
-        self.hidden_size = configs.hidden_size
-        self.num_layers = configs.num_layers
-        self.lstm = nn.LSTM(configs.input_size, configs.hidden_size, num_layers=3, batch_first=True)
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_layers, batch_first=True, dropout=0.2)
+        self.fc = nn.Linear(hidden_size, output_size)
 
-        self.head = nn.Sequential(
-            nn.Linear(configs.hidden_size, configs.hidden_size * 4),
-            nn.GELU(),
-            nn.Linear(configs.hidden_size * 4, configs.output_size)
-        )
-        self.fc = nn.Linear(configs.hidden_size, configs.output_size)
-    
-    def forward(self, x, pixel_emb=None):
+    def forward(self, x):
         out, _ = self.lstm(x)  
-        final_out = self.head(out)
-        # final_out = self.fc(out)  
-        return out, final_out.squeeze(-1)
+        # final_out = self.head(out)
+        final_out = self.fc(out)
+        return final_out, final_out.squeeze(-1)
 
-class LSTM_AlphaEarth(nn.Module):
-    def __init__(self, configs):
-        super(LSTM_AlphaEarth, self).__init__()
-        self.configs = configs
-        self.hidden_size = configs.hidden_size
-        self.num_layers = configs.num_layers
-        self.lstm = nn.LSTM(configs.hidden_size, configs.hidden_size, num_layers=3, batch_first=True)
-
-
-        self.encoder = nn.Sequential( 
-            nn.Linear(configs.input_size + 64, configs.hidden_size * 2),
-            nn.GELU(),
-            nn.Linear(configs.hidden_size * 2, configs.hidden_size)
-        )
-        self.head = nn.Sequential(
-            nn.Linear(configs.hidden_size, configs.hidden_size // 4),
-            nn.GELU(),
-            nn.Linear(configs.hidden_size // 4, configs.output_size)
-        )
-        self.fc = nn.Linear(configs.hidden_size, configs.output_size)
-    
-    def forward(self, x):
-        x = self.encoder(x)
-        out, _ = self.lstm(x)  
-        final_out = self.head(out)
-        # final_out = self.fc(out)  
-        return out, final_out.squeeze(-1)
-    
-class EALSTM(nn.Module):
-    def __init__(self, configs):
-        super(EALSTM, self).__init__()
-        self.configs = configs
-        self.device = configs.device
-        self.batch_size = configs.batch_size
-        self.input_size_dyn = configs.enc_in - configs.input_size_stat
-        self.input_size_stat = configs.input_size_stat
-        self.hidden_size = configs.hidden_size
-        self.batch_first = configs.batch_first
-        self.initial_forget_bias = configs.initial_forget_bias
-
-        self.weight_ih = nn.Parameter(torch.FloatTensor(self.input_size_dyn, 3 * self.hidden_size))
-        self.weight_hh = nn.Parameter(torch.FloatTensor(self.hidden_size, 3 * self.hidden_size))
-        self.weight_sh = nn.Parameter(torch.FloatTensor(self.input_size_stat, self.hidden_size))
-        self.bias = nn.Parameter(torch.FloatTensor(3 * self.hidden_size))
-        self.bias_s = nn.Parameter(torch.FloatTensor(self.hidden_size))
-
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.orthogonal_(self.weight_ih.data)
-        nn.init.orthogonal_(self.weight_sh)
-
-        weight_hh_data = torch.eye(self.hidden_size)
-        weight_hh_data = weight_hh_data.repeat(1, 3)
-        self.weight_hh.data = weight_hh_data
-
-        nn.init.constant_(self.bias.data, val=0)
-        nn.init.constant_(self.bias_s.data, val=0)
-
-        if self.initial_forget_bias != 0:
-            self.bias.data[:self.hidden_size] = self.initial_forget_bias
-
-    def forward(self, x_d: torch.Tensor, x_s: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.batch_first:
-            x_d = x_d.transpose(0, 1)
-
-        seq_len, batch_size, _ = x_d.size()
-
-        h_0 = x_d.data.new(batch_size, self.hidden_size).zero_()
-        c_0 = x_d.data.new(batch_size, self.hidden_size).zero_()
-        h_x = (h_0, c_0)
-
-        h_n, c_n = [], []
-        bias_batch = (self.bias.unsqueeze(0).expand(batch_size, *self.bias.size()))
-        bias_s_batch = (self.bias_s.unsqueeze(0).expand(batch_size, *self.bias_s.size()))
-        i = torch.sigmoid(torch.addmm(bias_s_batch, x_s, self.weight_sh))
-
-        for t in range(seq_len):
-            h_0, c_0 = h_x
-            gates = (torch.addmm(bias_batch, h_0, self.weight_hh) +
-                     torch.mm(x_d[t], self.weight_ih))
-            f, o, g = gates.chunk(3, 1)
-            c_1 = torch.sigmoid(f) * c_0 + i * torch.tanh(g)
-            h_1 = torch.sigmoid(o) * torch.tanh(c_1)
-            h_n.append(h_1)
-            c_n.append(c_1)
-
-            h_x = (h_1, c_1)
-
-        h_n = torch.stack(h_n, 0)
-        c_n = torch.stack(c_n, 0)
-
-        if self.batch_first:
-            h_n = h_n.transpose(0, 1)
-            c_n = c_n.transpose(0, 1)
-
-        return h_n, c_n
-
-class MyEALSTM(nn.Module):
-    def __init__(self,configs):
-        super(MyEALSTM, self).__init__()
-
-        self.configs = configs
-        self.device = configs.device
-
-        self.batch_size = configs.batch_size
-        self.input_size_dyn = configs.enc_in - configs.input_size_stat
-        self.input_size_stat = configs.input_size_stat
-        self.hidden_size = configs.hidden_size
-        self.batch_first = configs.batch_first
-        self.initial_forget_bias = configs.initial_forget_bias
-        self.dropout_rate = configs.dropout
-        self.concat_static = configs.concat_static
-        self.no_static = configs.no_static
-        self.lstm = EALSTM(configs=configs)
-        self.dropout = nn.Dropout(p=self.dropout_rate)
-        self.fc = nn.Linear(self.hidden_size, 1)
-
-
-    def forward(self, x: torch.Tensor) \
-            -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_d = x[:, :, self.input_size_stat:]
-        x_s = x[:, 0, :self.input_size_stat] 
-        if self.concat_static or self.no_static:
-            h_n, c_n = self.lstm(x_d)
-        else:
-            h_n, c_n = self.lstm(x_d, x_s)
-    
-        h_n = self.dropout(h_n)
-        out = self.fc(h_n)
-        return h_n, out.squeeze(2)
-
-class Chomp1d(nn.Module):
-    def __init__(self, chomp_size):
-        super(Chomp1d, self).__init__()
-        self.chomp_size = chomp_size
-
-    def forward(self, x):
-        return x[:, :, :-self.chomp_size].contiguous()
-
-
-class TemporalBlock(nn.Module):
-    def __init__(self, n_inputs, n_outputs, kernel_size, stride, dilation, padding, dropout=0.2):
-        super(TemporalBlock, self).__init__()
-        self.conv1 = weight_norm(nn.Conv1d(n_inputs, n_outputs, kernel_size,
-                                           stride=stride, padding=padding, dilation=dilation))
-        self.chomp1 = Chomp1d(padding)
-        self.relu1 = nn.ReLU()
-        self.dropout1 = nn.Dropout(dropout)
-
-        self.conv2 = weight_norm(nn.Conv1d(n_outputs, n_outputs, kernel_size,
-                                           stride=stride, padding=padding, dilation=dilation))
-        self.chomp2 = Chomp1d(padding)
-        self.relu2 = nn.ReLU()
-        self.dropout2 = nn.Dropout(dropout)
-
-        self.net = nn.Sequential(self.conv1, self.chomp1, self.relu1, self.dropout1,
-                                 self.conv2, self.chomp2, self.relu2, self.dropout2)
-        self.downsample = nn.Conv1d(n_inputs, n_outputs, 1) if n_inputs != n_outputs else None
-        self.relu = nn.ReLU()
-        self.init_weights()
-
-    def init_weights(self):
-        self.conv1.weight.data.normal_(0, 0.01)
-        self.conv2.weight.data.normal_(0, 0.01)
-        if self.downsample is not None:
-            self.downsample.weight.data.normal_(0, 0.01)
-
-    def forward(self, x):
-        # print('before tcn', x.shape)
-        out = self.net(x.unsqueeze(2)).squeeze(2)
-        # print('after tcn', out.shape)
-        res = x if self.downsample is None else self.downsample(x)
-        return self.relu(out + res)
-
-
-class TemporalConvNet(nn.Module):
-    def __init__(self, config):
-        super(TemporalConvNet, self).__init__()
-        layers = []
-        num_levels = len(config.num_channels)
-        for i in range(num_levels):
-            dilation_size = 2 ** i
-            layers += [TemporalBlock(config.seq_len, config.seq_len, config.kernel_size, stride=1, dilation=dilation_size,
-                                     padding=(config.kernel_size-1) * dilation_size, dropout=config.dropout)]
-
-        self.network = nn.Sequential(*layers)
-
-    def forward(self, x):
-        return self.network(x)
-    
-class MultiTCN(nn.Module):
-    def __init__(self, config):
-        super(MultiTCN, self).__init__()
-        self.tcn_blocks = nn.ModuleList([
-            TemporalConvNet(config) for _ in range(config.input_size)
-        ])
-
-        self.mlp = nn.Sequential(
-            nn.Linear(config.input_size, config.hidden_size), 
-            nn.ReLU(),
-            nn.Linear(config.hidden_size, config.output_size) 
-        )
-
-    def forward(self, x):
-        batch_size, seq_len, num_features = x.shape
-
-        tcn_outputs = []
-        for i in range(num_features):
-            feature_x = x[:, :, i] 
-            # print(feature_x.shape)
-            tcn_output = self.tcn_blocks[i](feature_x)
-            tcn_outputs.append(tcn_output)
-
-        combined_tcn_output = torch.stack(tcn_outputs, dim=-1)
-
-        final_output = self.mlp(combined_tcn_output).squeeze(2)
-        return combined_tcn_output, final_output
 
 class Transformer(nn.Module):
-    def __init__(self, config):
+    def __init__(self, input_size, hidden_size, num_layers, output_size):
         super(Transformer, self).__init__()
-        self.embedding = nn.Linear(config.input_size, config.hidden_size)  
+        self.embedding = nn.Linear(input_size, hidden_size)
         self.transformer = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=config.hidden_size, nhead=4, batch_first=True), 
-            num_layers=config.num_layers
+            nn.TransformerEncoderLayer(d_model=hidden_size, nhead=4, batch_first=True, dropout=0.2),
+            num_layers=num_layers
         )
-        self.fc_out = nn.Linear(config.hidden_size, config.output_size) 
+        self.fc_out = nn.Linear(hidden_size, output_size)
 
     def make_mask(self, src):
         seq_len = src.shape[1]
@@ -273,7 +82,7 @@ class Transformer(nn.Module):
         output = self.fc_out(transformer_out) 
         # print(output.shape) 
         
-        return transformer_out, output.squeeze(2)
+        return output, output.squeeze(-1)
     
 class iTransformer(nn.Module):
     """
@@ -326,97 +135,7 @@ class iTransformer(nn.Module):
         # dec_out = self.relu(dec_out[:,:,0])
         dec_out = self.relu(dec_out)
         return dec_emb, dec_out[:,:,0]
-    
-class Pyraformer(nn.Module):
-    """
-    Pyraformer: Pyramidal attention to reduce complexity
-    Paper link: https://openreview.net/pdf?id=0EXmFzUn5I
-    """
 
-    def __init__(self, configs, window_size=[2,2], inner_size=5):
-        """
-        window_size: list, the downsample window size in pyramidal attention.
-        inner_size: int, the size of neighbour attention
-        """
-        super().__init__()
-        self.task_name = configs.task_name
-        self.pred_len = configs.pred_len
-        self.d_model = configs.d_model
-
-        self.encoder = Pyra_Encoder(configs, window_size, inner_size)
-
-        if self.task_name == 'long_term_forecast':
-            self.projection = nn.Linear(
-                (len(window_size)+1)*self.d_model, self.pred_len * configs.enc_in)
-        self.linear = nn.Linear(configs.enc_in, configs.c_out)
-
-
-    def forward(self, x_enc, x_mark_enc=None):
-        enc_out = self.encoder(x_enc, x_mark_enc)[:, -1, :]
-        dec_emb = self.projection(enc_out).view(
-            enc_out.size(0), self.pred_len, -1)
-        dec_out = self.linear(dec_emb[:, -self.pred_len:, :] )
-        return dec_emb[:, -self.pred_len:, :], dec_out[:,:,0] # [B, L, D]
-    
-
-### TSMixer implmentation
-
-class ResBlock(nn.Module):
-    def __init__(self, configs):
-        super(ResBlock, self).__init__()
-
-        self.temporal = nn.Sequential(
-            nn.Linear(configs.seq_len, configs.d_model),
-            nn.ReLU(),
-            nn.Linear(configs.d_model, configs.seq_len),
-            nn.Dropout(configs.dropout)
-        )
-
-        self.channel = nn.Sequential(
-            nn.Linear(configs.enc_in, configs.d_model),
-            nn.ReLU(),
-            nn.Linear(configs.d_model, configs.enc_in),
-            nn.Dropout(configs.dropout)
-        )
-
-    def forward(self, x):
-        # x: [B, L, D]
-        x = x + self.temporal(x.transpose(1, 2)).transpose(1, 2)
-        x = x + self.channel(x)
-
-        return x
-
-
-class TSMixer(nn.Module):
-    def __init__(self, configs):
-        super(TSMixer, self).__init__()
-        self.task_name = configs.task_name
-        self.layer = configs.e_layers
-        self.model = nn.ModuleList([ResBlock(configs)
-                                    for _ in range(configs.e_layers)])
-        self.pred_len = configs.pred_len
-        self.projection = nn.Linear(configs.seq_len, configs.pred_len)
-
-        ## add a target projection layer for methane forecasting
-        self.output_layer = nn.Linear(configs.enc_in, configs.c_out)
-
-    def forecast(self, x_enc):
-
-        # x: [B, L, D]
-        for i in range(self.layer):
-            x_enc = self.model[i](x_enc)
-        enc_out = self.projection(x_enc.transpose(1, 2)).transpose(1, 2)
-        enc_out = self.output_layer(enc_out)
-
-        return enc_out
-
-    def forward(self, x_enc):
-        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc)
-            return dec_out[:, -self.pred_len:, :], dec_out.squeeze()  # [B, L, D], [B, L]
-        else:
-            raise ValueError('Only forecast tasks implemented yet')
-        
 
 
 # implementation of TimeMixer model
@@ -732,7 +451,7 @@ class TimeMixer(nn.Module):
         x_mark_enc = x_mark_sampling_list if x_mark_enc is not None else None
 
         return x_enc, x_mark_enc
-    
+
     def future_multi_mixing(self, B, enc_out_list, x_list):
         dec_out_list = []
         if self.channel_independence:
@@ -805,207 +524,24 @@ class TimeMixer(nn.Module):
     def forward(self, x_enc, x_mark_enc = None, mask=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
             dec_out = self.forecast(x_enc, x_mark_enc)
-            dec_out = self.final_layer(dec_out).squeeze()
+            dec_out = self.final_layer(dec_out).squeeze(-1)
             # print('TimeMixer output shape:', dec_out.shape)
             return dec_out, dec_out
         else:
             raise ValueError('Other tasks implemented yet')
-        
 
-### implementation of PatchTST model
-
-class Transpose(nn.Module):
-    def __init__(self, *dims, contiguous=False): 
-        super().__init__()
-        self.dims, self.contiguous = dims, contiguous
-    def forward(self, x):
-        if self.contiguous: return x.transpose(*self.dims).contiguous()
-        else: return x.transpose(*self.dims)
-
-
-class FlattenHead(nn.Module):
-    def __init__(self, n_vars, nf, target_window, head_dropout=0):
-        super().__init__()
-        self.n_vars = n_vars
-        self.flatten = nn.Flatten(start_dim=-2)
-        self.linear = nn.Linear(nf, target_window)
-        self.dropout = nn.Dropout(head_dropout)
-
-    def forward(self, x):  # x: [bs x nvars x d_model x patch_num]
-        x = self.flatten(x)
-        x = self.linear(x)
-        x = self.dropout(x)
-        return x
-
-
-class PatchTST(nn.Module):
-    """
-    Paper link: https://arxiv.org/pdf/2211.14730.pdf
-    """
-
-    def __init__(self, configs, patch_len=16, stride=8):
-        """
-        patch_len: int, patch len for patch_embedding
-        stride: int, stride for patch_embedding
-        """
-        super().__init__()
-        self.task_name = configs.task_name
-        self.seq_len = configs.seq_len
-        self.pred_len = configs.pred_len
-        padding = stride
-
-        # patching and embedding
-        self.patch_embedding = PatchEmbedding(
-            configs.d_model, patch_len, stride, padding, configs.dropout)
-
-        # Encoder
-        self.encoder = Encoder(
-            [
-                EncoderLayer(
-                    AttentionLayer(
-                        FullAttention(False, configs.factor, attention_dropout=configs.dropout,
-                                      output_attention=False), configs.d_model, configs.n_heads),
-                    configs.d_model,
-                    configs.d_ff,
-                    dropout=configs.dropout,
-                    activation=configs.activation
-                ) for l in range(configs.e_layers)
-            ],
-            norm_layer=nn.Sequential(Transpose(1,2), nn.BatchNorm1d(configs.d_model), Transpose(1,2))
-        )
-
-        # Prediction Head
-        self.head_nf = configs.d_model * \
-                       int((configs.seq_len - patch_len) / stride + 2)
-        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            self.head = FlattenHead(configs.enc_in, self.head_nf, configs.pred_len,
-                                    head_dropout=configs.dropout)
-        else:
-            raise ValueError('Only forecast task are supported yet!')
-        
-        self.final_layer = nn.Linear(configs.enc_in, configs.c_out)
-
-    def forecast(self, x_enc):
-        # Normalization from Non-stationary Transformer
-        means = x_enc.mean(1, keepdim=True).detach()
-        x_enc = x_enc - means
-        stdev = torch.sqrt(
-            torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
-        x_enc /= stdev
-
-        # do patching and embedding
-        x_enc = x_enc.permute(0, 2, 1)
-        # u: [bs * nvars x patch_num x d_model]
-        enc_out, n_vars = self.patch_embedding(x_enc)
-
-        # Encoder
-        # z: [bs * nvars x patch_num x d_model]
-        enc_out, attns = self.encoder(enc_out)
-        # z: [bs x nvars x patch_num x d_model]
-        enc_out = torch.reshape(
-            enc_out, (-1, n_vars, enc_out.shape[-2], enc_out.shape[-1]))
-        # z: [bs x nvars x d_model x patch_num]
-        enc_out = enc_out.permute(0, 1, 3, 2)
-
-        # Decoder
-        dec_out = self.head(enc_out)  # z: [bs x nvars x target_window]
-        dec_out = dec_out.permute(0, 2, 1)
-
-        # De-Normalization from Non-stationary Transformer
-        dec_out = dec_out * \
-                  (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-        dec_out = dec_out + \
-                  (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-        return dec_out
-
-    def forward(self, x_enc, mask=None):
-        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
-            dec_out = self.forecast(x_enc)
-            dec_out = self.final_layer(dec_out).squeeze()
-            return dec_out[:, -self.pred_len:], dec_out  # [B, L, D]
-        return None
-
-
-### implementation of P-sLSTM model
-from einops import rearrange
-
-from xlstm.xlstm_block_stack import xLSTMBlockStack, xLSTMBlockStackConfig
-from xlstm.blocks.slstm.block import sLSTMBlockConfig
-from xlstm.blocks.slstm.layer import sLSTMLayerConfig
-from xlstm.components.feedforward import FeedForwardConfig
-
-class P_sLSTM(nn.Module):
-
-    def __init__(self, configs):
-        super(P_sLSTM, self).__init__()
-        self.seq_len = configs.seq_len
-        self.pred_len = configs.pred_len
-        self.channel = configs.channel
-        self.embedding_dim = configs.embedding_dim
-        self.patch_size = configs.patch_size  # patch size
-        self.stride = configs.stride  # the stride
-        self.patch_num = (configs.seq_len - self.patch_size) // self.stride + 1  # the number of patches
-
-        # xLSTM configuration
-        cfg = xLSTMBlockStackConfig(
-            # mlstm_block=mLSTMBlockConfig(
-            #     mlstm=mLSTMLayerConfig(conv1d_kernel_size=configs.conv1d_kernel_size, 
-            #                            qkv_proj_blocksize=4, num_heads=configs.num_heads)
-            # ),
-            slstm_block=sLSTMBlockConfig(
-                slstm=sLSTMLayerConfig(num_heads=configs.num_heads, 
-                                       conv1d_kernel_size=configs.conv1d_kernel_size,
-                                       bias_init="powerlaw_blockdependent",
-                                       backend="vanilla"),
-                feedforward=FeedForwardConfig(proj_factor=1.3, act_fn="gelu"),
-            ),
-            context_length=self.seq_len,
-            num_blocks=configs.num_blocks,
-            embedding_dim=configs.embedding_dim,
-            slstm_at="all"
-        )
-
-        self.embedding = nn.Linear(self.patch_size, self.embedding_dim)  
-        self.xlstm_stack = xLSTMBlockStack(cfg)
-        self.projection = nn.Linear(self.embedding_dim * self.patch_num, self.pred_len)  
-        self.final_layer = nn.Linear(configs.channel, configs.c_out)
-
-    def forward(self, x):
-
-        # x: [Batch, Input length, Channel]
-        B, L, C = x.shape
-
-        # Rearrange dimensions 
-        x = rearrange(x, 'b l c -> b c l')
-
-        # Create patches
-        x = rearrange(x, 'b c l -> (b c) l')  # [(B * C), Num_patches, Patch_size]
-        x = x.unfold(dimension=-1, size=self.patch_size, step=self.stride)  # [(B * C), Num_patches, Patch_size]
-
-        x = self.embedding(x)  # [(B * C), Num_patches, Embedding_dim]
-
-        x = self.xlstm_stack(x)  # [(B * C), Num_patches, Embedding_dim]
-
-        x = x.flatten(1)  # [(B * C), Num_patches * Embedding_dim]
-
-        x = self.projection(x)  # [(B * C), Pred_len]
-
-        # Reshape back to b c l
-        x = rearrange(x, '(b c) l -> b c l', b=B, c=C)  # [B, C, Pred_len]
-
-        # Reshape from b c l to b l c
-        x = rearrange(x, 'b c l -> b l c')  # [B, Pred_len, C]
-        x = self.final_layer(x).squeeze()  # [B, Pred_len, c_out]
-        # print('P-sLSTM output shape:', x.shape)
-
-        return x, x
-    
 
 
 ### implementation of DUET model
 
 from DUET.ts_benchmark.baselines.duet.layers.linear_extractor_cluster import Linear_extractor_cluster
-from DUET.ts_benchmark.baselines.duet.utils.masked_attention import Mahalanobis_mask, Encoder, EncoderLayer, FullAttention, AttentionLayer
+from DUET.ts_benchmark.baselines.duet.utils.masked_attention import (
+    AttentionLayer as DUETAttentionLayer,
+    Encoder as DUETEncoder,
+    EncoderLayer as DUETEncoderLayer,
+    FullAttention as DUETFullAttention,
+    Mahalanobis_mask,
+)
 
 
 class DUET(nn.Module):
@@ -1015,11 +551,11 @@ class DUET(nn.Module):
         self.CI = config.CI
         self.n_vars = config.enc_in
         self.mask_generator = Mahalanobis_mask(config.seq_len)
-        self.Channel_transformer = Encoder(
+        self.Channel_transformer = DUETEncoder(
             [
-                EncoderLayer(
-                    AttentionLayer(
-                        FullAttention(
+                DUETEncoderLayer(
+                    DUETAttentionLayer(
+                        DUETFullAttention(
                             True,
                             config.factor,
                             attention_dropout=config.dropout,
@@ -1068,5 +604,550 @@ class DUET(nn.Module):
 
         output = rearrange(output, 'b n d -> b d n')
         output = self.cluster.revin(output, "denorm")
-        output = self.final_layer(output).squeeze()
+        output = self.final_layer(output).squeeze(-1)
         return L_importance, output
+
+
+
+# implementation of TimeXer model
+class FlattenHead(nn.Module):
+    def __init__(self, n_vars, nf, target_window, head_dropout=0):
+        super().__init__()
+        self.n_vars = n_vars
+        self.flatten = nn.Flatten(start_dim=-2)
+        self.linear = nn.Linear(nf, target_window)
+        self.dropout = nn.Dropout(head_dropout)
+
+    def forward(self, x):  # x: [bs x nvars x d_model x patch_num]
+        x = self.flatten(x)
+        x = self.linear(x)
+        x = self.dropout(x)
+        return x
+
+
+class EnEmbedding(nn.Module):
+    def __init__(self, n_vars, d_model, patch_len, dropout):
+        super(EnEmbedding, self).__init__()
+        # Patching
+        self.patch_len = patch_len
+
+        self.value_embedding = nn.Linear(patch_len, d_model, bias=False)
+        self.glb_token = nn.Parameter(torch.randn(1, n_vars, 1, d_model))
+        self.position_embedding = PositionalEmbedding(d_model)
+
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # do patching
+        n_vars = x.shape[1]
+        glb = self.glb_token.repeat((x.shape[0], 1, 1, 1))
+
+        x = x.unfold(dimension=-1, size=self.patch_len, step=self.patch_len)
+        x = torch.reshape(x, (x.shape[0] * x.shape[1], x.shape[2], x.shape[3]))
+        # Input encoding
+        x = self.value_embedding(x) + self.position_embedding(x)
+        x = torch.reshape(x, (-1, n_vars, x.shape[-2], x.shape[-1]))
+        x = torch.cat([x, glb], dim=2)
+        x = torch.reshape(x, (x.shape[0] * x.shape[1], x.shape[2], x.shape[3]))
+        return self.dropout(x), n_vars
+
+
+class TimeXerEncoder(nn.Module):
+    def __init__(self, layers, norm_layer=None, projection=None):
+        super(TimeXerEncoder, self).__init__()
+        self.layers = nn.ModuleList(layers)
+        self.norm = norm_layer
+        self.projection = projection
+
+    def forward(self, x, cross, x_mask=None, cross_mask=None, tau=None, delta=None):
+        for layer in self.layers:
+            x = layer(x, cross, x_mask=x_mask, cross_mask=cross_mask, tau=tau, delta=delta)
+
+        if self.norm is not None:
+            x = self.norm(x)
+
+        if self.projection is not None:
+            x = self.projection(x)
+        return x
+
+
+class TimeXerEncoderLayer(nn.Module):
+    def __init__(self, self_attention, cross_attention, d_model, d_ff=None,
+                 dropout=0.1, activation="relu"):
+        super(TimeXerEncoderLayer, self).__init__()
+        d_ff = d_ff or 4 * d_model
+        self.self_attention = self_attention
+        self.cross_attention = cross_attention
+        self.conv1 = nn.Conv1d(in_channels=d_model, out_channels=d_ff, kernel_size=1)
+        self.conv2 = nn.Conv1d(in_channels=d_ff, out_channels=d_model, kernel_size=1)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.activation = F.relu if activation == "relu" else F.gelu
+
+    def forward(self, x, cross, x_mask=None, cross_mask=None, tau=None, delta=None):
+        B, L, D = cross.shape
+        x = x + self.dropout(self.self_attention(
+            x, x, x,
+            attn_mask=x_mask,
+            tau=tau, delta=None
+        )[0])
+        x = self.norm1(x)
+
+        x_glb_ori = x[:, -1, :].unsqueeze(1)
+        x_glb = torch.reshape(x_glb_ori, (B, -1, D))
+        x_glb_attn = self.dropout(self.cross_attention(
+            x_glb, cross, cross,
+            attn_mask=cross_mask,
+            tau=tau, delta=delta
+        )[0])
+        x_glb_attn = torch.reshape(x_glb_attn,
+                                   (x_glb_attn.shape[0] * x_glb_attn.shape[1], x_glb_attn.shape[2])).unsqueeze(1)
+        x_glb = x_glb_ori + x_glb_attn
+        x_glb = self.norm2(x_glb)
+
+        y = x = torch.cat([x[:, :-1, :], x_glb], dim=1)
+
+        y = self.dropout(self.activation(self.conv1(y.transpose(-1, 1))))
+        y = self.dropout(self.conv2(y).transpose(-1, 1))
+
+        return self.norm3(x + y)
+
+
+class TimeXer(nn.Module):
+
+    def __init__(self, configs):
+        super(TimeXer, self).__init__()
+        self.task_name = configs.task_name
+        self.features = configs.features
+        self.seq_len = configs.seq_len
+        self.pred_len = configs.pred_len
+        self.use_norm = configs.use_norm
+        self.patch_len = configs.patch_len
+        self.patch_num = int(configs.seq_len // configs.patch_len)
+        self.n_vars = 1 if configs.features == 'MS' else configs.enc_in
+        # Embedding
+        self.en_embedding = EnEmbedding(self.n_vars, configs.d_model, self.patch_len, configs.dropout)
+
+        self.ex_embedding = DataEmbedding_inverted(configs.seq_len, configs.d_model, configs.embed, configs.freq,
+                                                   configs.dropout)
+
+        # Encoder-only architecture
+        self.encoder = TimeXerEncoder(
+            [
+                TimeXerEncoderLayer(
+                    AttentionLayer(
+                        FullAttention(False, configs.factor, attention_dropout=configs.dropout,
+                                      output_attention=False),
+                        configs.d_model, configs.n_heads),
+                    AttentionLayer(
+                        FullAttention(False, configs.factor, attention_dropout=configs.dropout,
+                                      output_attention=False),
+                        configs.d_model, configs.n_heads),
+                    configs.d_model,
+                    configs.d_ff,
+                    dropout=configs.dropout,
+                    activation=configs.activation,
+                )
+                for l in range(configs.e_layers)
+            ],
+            norm_layer=torch.nn.LayerNorm(configs.d_model)
+        )
+        self.head_nf = configs.d_model * (self.patch_num + 1)
+        self.head = FlattenHead(configs.enc_in, self.head_nf, configs.pred_len,
+                                head_dropout=configs.dropout)
+        self.final_layer = nn.Linear(self.n_vars, configs.c_out)
+
+    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        if self.use_norm:
+            # Normalization from Non-stationary Transformer
+            means = x_enc.mean(1, keepdim=True).detach()
+            x_enc = x_enc - means
+            stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
+            x_enc /= stdev
+
+        _, _, N = x_enc.shape
+
+        en_embed, n_vars = self.en_embedding(x_enc[:, :, -1].unsqueeze(-1).permute(0, 2, 1))
+        ex_embed = self.ex_embedding(x_enc[:, :, :-1], x_mark_enc)
+
+        enc_out = self.encoder(en_embed, ex_embed)
+        enc_out = torch.reshape(
+            enc_out, (-1, n_vars, enc_out.shape[-2], enc_out.shape[-1]))
+        # z: [bs x nvars x d_model x patch_num]
+        enc_out = enc_out.permute(0, 1, 3, 2)
+
+        dec_out = self.head(enc_out)  # z: [bs x nvars x target_window]
+        dec_out = dec_out.permute(0, 2, 1)
+
+        if self.use_norm:
+            # De-Normalization from Non-stationary Transformer
+            dec_out = dec_out * (stdev[:, 0, -1:].unsqueeze(1).repeat(1, self.pred_len, 1))
+            dec_out = dec_out + (means[:, 0, -1:].unsqueeze(1).repeat(1, self.pred_len, 1))
+
+        return dec_out
+
+
+    def forecast_multi(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        if self.use_norm:
+            # Normalization from Non-stationary Transformer
+            means = x_enc.mean(1, keepdim=True).detach()
+            x_enc = x_enc - means
+            stdev = torch.sqrt(torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
+            x_enc /= stdev
+
+        _, _, N = x_enc.shape
+
+        en_embed, n_vars = self.en_embedding(x_enc.permute(0, 2, 1))
+        ex_embed = self.ex_embedding(x_enc, x_mark_enc)
+
+        enc_out = self.encoder(en_embed, ex_embed)
+        enc_out = torch.reshape(
+            enc_out, (-1, n_vars, enc_out.shape[-2], enc_out.shape[-1]))
+        # z: [bs x nvars x d_model x patch_num]
+        enc_out = enc_out.permute(0, 1, 3, 2)
+
+        dec_out = self.head(enc_out)  # z: [bs x nvars x target_window]
+        dec_out = dec_out.permute(0, 2, 1)
+
+        if self.use_norm:
+            # De-Normalization from Non-stationary Transformer
+            dec_out = dec_out * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+            dec_out = dec_out + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+
+        return dec_out
+
+    def forward(self, x_enc, x_mark_enc=None, x_dec=None, x_mark_dec=None, mask=None):
+        if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
+            if self.features == 'M':
+                dec_out = self.forecast_multi(x_enc, x_mark_enc, x_dec, x_mark_dec)
+            else:
+                dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
+            dec_out = self.final_layer(dec_out[:, -self.pred_len:, :])  # [B, L, c_out]
+            return dec_out, dec_out.squeeze(-1)
+        else:
+            return None
+
+
+class _STSSDLGraphConv(nn.Module):
+    def __init__(self, dim_in, dim_out, cheb_k, num_support):
+        super().__init__()
+        self.cheb_k = cheb_k
+        self.weights = nn.Parameter(torch.empty(num_support * cheb_k * dim_in, dim_out))
+        self.bias = nn.Parameter(torch.empty(dim_out))
+        nn.init.xavier_normal_(self.weights)
+        nn.init.zeros_(self.bias)
+
+    def forward(self, x, supports):
+        graph_features = []
+        for support in supports:
+            if support.dim() == 2:
+                support_ks = [torch.eye(support.shape[0], device=support.device), support]
+                for _ in range(2, self.cheb_k):
+                    support_ks.append(torch.matmul(2 * support, support_ks[-1]) - support_ks[-2])
+                graph_features.extend(torch.einsum("nm,bmc->bnc", graph, x) for graph in support_ks[:self.cheb_k])
+            else:
+                eye = torch.eye(support.shape[1], device=support.device).repeat(support.shape[0], 1, 1)
+                support_ks = [eye, support]
+                for _ in range(2, self.cheb_k):
+                    support_ks.append(torch.matmul(2 * support, support_ks[-1]) - support_ks[-2])
+                graph_features.extend(torch.einsum("bnm,bmc->bnc", graph, x) for graph in support_ks[:self.cheb_k])
+
+        x_g = torch.cat(graph_features, dim=-1)
+        return torch.einsum("bni,io->bno", x_g, self.weights) + self.bias
+
+
+class _STSSDLCell(nn.Module):
+    def __init__(self, node_num, dim_in, dim_out, cheb_k, num_support):
+        super().__init__()
+        self.node_num = node_num
+        self.hidden_dim = dim_out
+        self.gate = _STSSDLGraphConv(dim_in + dim_out, 2 * dim_out, cheb_k, num_support)
+        self.update = _STSSDLGraphConv(dim_in + dim_out, dim_out, cheb_k, num_support)
+
+    def forward(self, x, state, supports):
+        input_and_state = torch.cat((x, state), dim=-1)
+        z_r = torch.sigmoid(self.gate(input_and_state, supports))
+        z, r = torch.split(z_r, self.hidden_dim, dim=-1)
+        candidate = torch.cat((x, z * state), dim=-1)
+        hc = torch.tanh(self.update(candidate, supports))
+        return r * state + (1 - r) * hc
+
+    def init_hidden_state(self, batch_size, device):
+        return torch.zeros(batch_size, self.node_num, self.hidden_dim, device=device)
+
+
+class _STSSDLEncoder(nn.Module):
+    def __init__(self, node_num, dim_in, dim_out, cheb_k, rnn_layers, num_support):
+        super().__init__()
+        self.node_num = node_num
+        self.input_dim = dim_in
+        self.rnn_layers = rnn_layers
+        self.cells = nn.ModuleList()
+        self.cells.append(_STSSDLCell(node_num, dim_in, dim_out, cheb_k, num_support))
+        for _ in range(1, rnn_layers):
+            self.cells.append(_STSSDLCell(node_num, dim_out, dim_out, cheb_k, num_support))
+
+    def forward(self, x, init_state, supports):
+        assert x.shape[2] == self.node_num and x.shape[3] == self.input_dim
+        current_inputs = x
+        output_hidden = []
+        for i, cell in enumerate(self.cells):
+            state = init_state[i]
+            inner_states = []
+            for t in range(x.shape[1]):
+                state = cell(current_inputs[:, t, :, :], state, supports)
+                inner_states.append(state)
+            output_hidden.append(state)
+            current_inputs = torch.stack(inner_states, dim=1)
+        return current_inputs, output_hidden
+
+    def init_hidden(self, batch_size, device):
+        return [cell.init_hidden_state(batch_size, device) for cell in self.cells]
+
+
+class _STSSDLDecoder(nn.Module):
+    def __init__(self, node_num, dim_in, dim_out, cheb_k, rnn_layers, num_support):
+        super().__init__()
+        self.node_num = node_num
+        self.input_dim = dim_in
+        self.rnn_layers = rnn_layers
+        self.cells = nn.ModuleList()
+        self.cells.append(_STSSDLCell(node_num, dim_in, dim_out, cheb_k, num_support))
+        for _ in range(1, rnn_layers):
+            self.cells.append(_STSSDLCell(node_num, dim_out, dim_out, cheb_k, num_support))
+
+    def forward(self, xt, init_state, supports):
+        assert xt.shape[1] == self.node_num and xt.shape[2] == self.input_dim
+        current_inputs = xt
+        output_hidden = []
+        for i, cell in enumerate(self.cells):
+            state = cell(current_inputs, init_state[i], supports)
+            output_hidden.append(state)
+            current_inputs = state
+        return current_inputs, output_hidden
+
+
+class _STSSDLCore(nn.Module):
+    def __init__(self, num_nodes, input_dim, output_dim, horizon, rnn_units, rnn_layers,
+                 cheb_k=2, ycov_dim=1, prototype_num=20, prototype_dim=64, adj_mx=None):
+        super().__init__()
+        self.num_nodes = num_nodes
+        self.output_dim = output_dim
+        self.horizon = horizon
+        self.rnn_layers = rnn_layers
+        self.prototype_num = prototype_num
+        self.prototype_dim = prototype_dim
+
+        supports = self._prepare_supports(adj_mx, num_nodes)
+        self.num_support = len(supports)
+        for i, support in enumerate(supports):
+            self.register_buffer(f"support_{i}", support)
+
+        self.prototypes = nn.ParameterDict({
+            "prototypes": nn.Parameter(torch.empty(prototype_num, prototype_dim)),
+            "Wq": nn.Parameter(torch.empty(rnn_units, prototype_dim)),
+        })
+        for param in self.prototypes.values():
+            nn.init.xavier_normal_(param)
+
+        self.encoder = _STSSDLEncoder(num_nodes, input_dim, rnn_units, cheb_k, rnn_layers, self.num_support)
+        self.decoder_dim = rnn_units + prototype_dim
+        self.decoder = _STSSDLDecoder(num_nodes, output_dim + ycov_dim, self.decoder_dim, cheb_k, rnn_layers, 1)
+        self.proj = nn.Linear(self.decoder_dim, output_dim)
+        self.hypernet = nn.Linear(self.decoder_dim * 2, 10)
+
+    @staticmethod
+    def _prepare_supports(adj_mx, num_nodes):
+        if adj_mx is None:
+            return [torch.eye(num_nodes, dtype=torch.float32)]
+        if isinstance(adj_mx, torch.Tensor):
+            adj_mx = [adj_mx]
+
+        supports = []
+        for support in adj_mx:
+            support = torch.as_tensor(support, dtype=torch.float32)
+            if support.shape[-1] != num_nodes or support.shape[-2] != num_nodes:
+                raise ValueError(f"Adjacency shape {tuple(support.shape)} does not match num_nodes={num_nodes}")
+            supports.append(support)
+        return supports
+
+    def _supports(self, device):
+        return [getattr(self, f"support_{i}").to(device) for i in range(self.num_support)]
+
+    def _query_prototypes(self, h_t):
+        query = torch.matmul(h_t, self.prototypes["Wq"])
+        att_score = torch.softmax(torch.matmul(query, self.prototypes["prototypes"].t()), dim=-1)
+        value = torch.matmul(att_score, self.prototypes["prototypes"])
+        return value, query
+
+    def forward(self, x, x_his, y_cov):
+        supports_en = self._supports(x.device)
+        init_state = self.encoder.init_hidden(x.shape[0], x.device)
+        h_en, _ = self.encoder(x, init_state, supports_en)
+        # For the node-free baseline wrapper, the historical sequence is the
+        # same as the current sequence. Reusing h_en avoids a second encoder pass.
+        if x_his is None:
+            h_his_en = h_en
+        else:
+            h_his_en, _ = self.encoder(x_his, init_state, supports_en)
+
+        h_t = h_en[:, -1, :, :]
+        h_a = h_his_en[:, -1, :, :]
+        v_t, q_t = self._query_prototypes(h_t)
+        v_a, q_a = self._query_prototypes(h_a)
+
+        h_de = torch.cat([h_t, v_t], dim=-1)
+        h_aug = torch.cat([h_t, v_t, h_a, v_a], dim=-1)
+        node_embeddings = self.hypernet(h_aug)
+        support = F.softmax(F.relu(torch.einsum("bnc,bmc->bnm", node_embeddings, node_embeddings)), dim=-1)
+        supports_de = [support]
+
+        ht_list = [h_de] * self.rnn_layers
+        go = torch.zeros((x.shape[0], self.num_nodes, self.output_dim), device=x.device)
+        out = []
+        for t in range(self.horizon):
+            h_de, ht_list = self.decoder(torch.cat([go, y_cov[:, t, ...]], dim=-1), ht_list, supports_de)
+            go = self.proj(h_de)
+            out.append(go)
+
+        latent_dis = torch.mean(torch.abs(q_t - q_a), dim=-1)
+        return torch.stack(out, dim=1), latent_dis
+
+
+class STSSDL(nn.Module):
+    """
+    ST-SSDL adapter for sequence baselines.
+
+    The original model is graph-based ([B, T, N, C]); by default we run each
+    sample as one independent node, so the project dataloaders can keep using
+    [B, T, C].
+    """
+    def __init__(self, input_size, hidden_size=128, num_layers=1, output_size=1,
+                 seq_len=12, pred_len=None, adj_mx=None, num_nodes=1, cheb_k=2,
+                 ycov_dim=1, prototype_num=20, prototype_dim=64):
+        super().__init__()
+        self.seq_len = seq_len
+        self.pred_len = pred_len or seq_len
+        self.output_size = output_size
+        self.ycov_dim = ycov_dim
+
+        if adj_mx is not None:
+            first_adj = adj_mx[0] if isinstance(adj_mx, (list, tuple)) else adj_mx
+            num_nodes = int(torch.as_tensor(first_adj).shape[-1])
+
+        self.core = _STSSDLCore(
+            num_nodes=num_nodes,
+            input_dim=input_size,
+            output_dim=output_size,
+            horizon=self.pred_len,
+            rnn_units=hidden_size,
+            rnn_layers=max(1, num_layers),
+            cheb_k=cheb_k,
+            ycov_dim=ycov_dim,
+            prototype_num=prototype_num,
+            prototype_dim=prototype_dim,
+            adj_mx=adj_mx,
+        )
+
+    def forward(self, x):
+        if x.dim() == 3:
+            if self.core.num_nodes != 1:
+                raise ValueError("STSSDL needs [B, T, N, C] input when num_nodes > 1")
+            x_graph = x.unsqueeze(2)
+        elif x.dim() == 4:
+            x_graph = x
+        else:
+            raise ValueError(f"STSSDL expected [B, T, C] or [B, T, N, C], got {tuple(x.shape)}")
+
+        batch_size, _, num_nodes, _ = x_graph.shape
+        if num_nodes != self.core.num_nodes:
+            raise ValueError(f"Input has {num_nodes} nodes, but model was built for {self.core.num_nodes}")
+
+        month_cov = torch.linspace(0, 1, self.pred_len, device=x.device, dtype=x.dtype)
+        y_cov = month_cov.view(1, self.pred_len, 1, 1).expand(batch_size, -1, num_nodes, self.ycov_dim)
+        output, latent_dis = self.core(x_graph, None, y_cov)
+
+        if output.shape[2] == 1:
+            output = output.squeeze(2)
+        return output, output.squeeze(-1)
+
+
+class _FlowRevNorm(nn.Module):
+    def __init__(self, feature_dim, axis=1, eps=1e-5, affine=True):
+        super().__init__()
+        self.axis = axis
+        self.eps = eps
+        self.affine = affine
+        if affine:
+            self.affine_weight = nn.Parameter(torch.ones(feature_dim))
+            self.affine_bias = nn.Parameter(torch.zeros(feature_dim))
+        self.mean = None
+        self.stdev = None
+
+    def forward(self, x, mode="norm"):
+        if mode == "norm":
+            self.mean = x.mean(dim=self.axis, keepdim=True).detach()
+            var = x.var(dim=self.axis, keepdim=True, unbiased=False)
+            self.stdev = torch.sqrt(var + self.eps).detach()
+            x = (x - self.mean) / self.stdev
+            if self.affine:
+                x = x * self.affine_weight + self.affine_bias
+            return x
+
+        if self.affine:
+            x = (x - self.affine_bias) / self.affine_weight
+        return x * self.stdev + self.mean
+
+
+class _FlowMixingModule(nn.Module):
+    def __init__(self, seq_len, feature_dim):
+        super().__init__()
+        self.seq_len = seq_len
+        self.feature_dim = feature_dim
+        self.W = nn.Parameter(torch.empty(seq_len, seq_len))
+        self.scale_t = nn.Parameter(torch.ones(1))
+        self.scale_f = nn.Parameter(torch.ones(1))
+        self.K = nn.Parameter(torch.empty(feature_dim, feature_dim))
+        self.Q = nn.Parameter(torch.empty(feature_dim, feature_dim))
+        nn.init.xavier_normal_(self.W)
+        nn.init.orthogonal_(self.K)
+        nn.init.orthogonal_(self.Q)
+        self.register_buffer("identity_t", torch.eye(seq_len))
+        self.register_buffer("identity_f", torch.eye(feature_dim))
+
+    def forward(self, x):
+        Wt = self.scale_t * self.identity_t + self.W * self.W
+        attention = F.softmax(self.Q @ self.K.T / (self.feature_dim ** 0.5), dim=0)
+        scale_factor = self.scale_f.pow(2)
+        Wf_T = (self.identity_f + scale_factor * attention) / (1.0 + scale_factor)
+        return torch.matmul(torch.matmul(Wt, x), Wf_T)
+
+
+class FlowMixer(nn.Module):
+    def __init__(self, input_size, hidden_size=128, num_layers=1, output_size=1,
+                 seq_len=12, pred_len=None, dropout=0.2, revin=True):
+        super().__init__()
+        self.seq_len = seq_len
+        self.pred_len = pred_len or seq_len
+        self.revin = revin
+        self.norm = _FlowRevNorm(input_size, axis=1) if revin else nn.Identity()
+        self.dropout = nn.Dropout(dropout)
+        self.mixer = _FlowMixingModule(seq_len, input_size)
+        self.temporal_projection = (
+            nn.Identity() if self.pred_len == seq_len else nn.Linear(seq_len, self.pred_len)
+        )
+        self.output_projection = nn.Linear(input_size, output_size)
+
+    def forward(self, x):
+        if x.shape[1] != self.seq_len:
+            raise ValueError(f"FlowMixer was built for seq_len={self.seq_len}, got {x.shape[1]}")
+
+        z = self.norm(x, mode="norm") if self.revin else x
+        z = self.dropout(z)
+        z = self.mixer(z)
+        z = self.norm(z, mode="denorm") if self.revin else z
+        z = self.temporal_projection(z.transpose(1, 2)).transpose(1, 2)
+        output = self.output_projection(z)
+        return output, output.squeeze(-1)

@@ -10,7 +10,7 @@ import numpy as np
 
 parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
-parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, transformer")
+parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, Transformer, iTransformer, TimeMixer, DUET, STSSDL, FlowMixer, TimeXer")
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
 parser.add_argument("--use_temporal", action="store_true", help="Enable temporal GRU in TNP")
 parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
@@ -19,6 +19,7 @@ parser.add_argument("--topk", type=int, default=100, help="Top-K attention for T
 parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10", action="store_true", help="Whether to include a Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10_target", action="store_true", help="Whether to include a Q10 constraint on the target predictions in TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--run_id", type=str, default=None, help="Optional run id used to isolate logs and checkpoints")
 args = parser.parse_args()
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
@@ -46,7 +47,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     lr = 5e-4
     grad_clip = 0.5
     log_interval = 10
-    save_dir = "./checkpoints"
+    save_dir = os.environ.get("METHANE_CHECKPOINT_DIR", "./checkpoints")
     os.makedirs(save_dir, exist_ok=True)
     print("Loading data...")
 
@@ -517,19 +518,25 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
 
 
 if __name__ == "__main__":
-    os.makedirs("./logs", exist_ok=True)
-    
     scenario = args.task
     env_flag = "with_vars" if args.with_env else "no_vars"
     usetemporal_flag = "temporal" if args.use_temporal else "spatial_only"
+    run_id = args.run_id or os.environ.get("METHANE_RUN_ID")
+    log_dir = os.path.join("logs", run_id) if run_id else "logs"
+    checkpoint_dir = os.path.join("checkpoints", run_id) if run_id else "checkpoints"
+    os.makedirs(log_dir, exist_ok=True)
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    os.environ["METHANE_CHECKPOINT_DIR"] = checkpoint_dir
+
     logging.basicConfig(
-        filename=f"logs/{args.model}_{scenario}_{env_flag}_{usetemporal_flag}.log" if scenario else "logs/training-unknown.log", 
+        filename=os.path.join(log_dir, f"{args.model}_{scenario}_{env_flag}_{usetemporal_flag}.log") if scenario else os.path.join(log_dir, "training-unknown.log"),
         filemode="a",
         format="%(asctime)s - %(levelname)s - %(message)s",
         level=logging.INFO 
     )
     logger = logging.getLogger()
     model = args.model
+    baseline_model_key = model.replace("-", "").replace("_", "").lower()
     if model == 'TNP':
         logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
         if scenario == 'temporal':
@@ -546,7 +553,7 @@ if __name__ == "__main__":
             avg_r2 = np.mean(r2s)
             print(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
             logger.info(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
-    elif model in ('LSTM', 'Transformer'):
+    elif baseline_model_key in ('lstm', 'transformer', 'itransformer', 'timemixer', 'duet', 'stssdl', 'flowmixer', 'timexer'):
         from train_baseline import train_baseline
         logger.info(f"Training {model} on {scenario} scenario")
         if scenario == 'temporal':

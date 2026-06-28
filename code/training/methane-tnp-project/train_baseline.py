@@ -2,12 +2,18 @@ import torch
 import torch.nn as nn
 import numpy as np
 import os
+import sys
 import logging
 import time
 from torch.utils.data import Dataset, DataLoader
 from sklearn.metrics import r2_score, mean_squared_error
-from baseline_models import LSTM, Transformer
+from config import make_baseline_config
 from utils import spatial_kfold_split
+
+BASELINE_DIR = os.path.join(os.path.dirname(__file__), "baseline")
+if BASELINE_DIR not in sys.path:
+    sys.path.insert(0, BASELINE_DIR)
+from model import DUET, FlowMixer, LSTM, STSSDL, TimeMixer, TimeXer, Transformer, iTransformer
 
 
 # ============================================================
@@ -128,6 +134,32 @@ def get_station_splits(n_stations, scenario, spatial_seed=42, train_ratio=0.8,
         raise ValueError(f"Unknown scenario: {scenario}")
 
 
+def create_baseline_model(model_name, input_size, hidden_size, num_layers, output_size,
+                          seq_len=12, pred_len=12):
+    normalized_name = model_name.replace("-", "").replace("_", "").lower()
+    config = make_baseline_config(input_size, hidden_size, num_layers, output_size, seq_len, pred_len)
+
+    if normalized_name == "lstm":
+        return LSTM(input_size, hidden_size, num_layers, output_size)
+    if normalized_name == "transformer":
+        return Transformer(input_size, hidden_size, num_layers, output_size)
+    if normalized_name == "stssdl":
+        # ST-SSDL uses original one-layer setting.
+        return STSSDL(input_size, hidden_size, 1, output_size, seq_len=seq_len, pred_len=pred_len)
+    if normalized_name == "flowmixer":
+        return FlowMixer(input_size, hidden_size, num_layers, output_size, seq_len=seq_len, pred_len=pred_len)
+    if normalized_name == "itransformer":
+        return iTransformer(config)
+    if normalized_name == "timemixer":
+        return TimeMixer(config)
+    if normalized_name == "timexer":
+        return TimeXer(config)
+    if normalized_name == "duet":
+        return DUET(config)
+
+    raise ValueError(f"Unknown model: {model_name}")
+
+
 # ============================================================
 # Training function
 # ============================================================
@@ -137,7 +169,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
                    test_region='europe', fold=0):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    save_dir = "./checkpoints"
+    save_dir = os.environ.get("METHANE_CHECKPOINT_DIR", "./checkpoints")
     os.makedirs(save_dir, exist_ok=True)
 
     # Hyperparams
@@ -149,7 +181,10 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     tem_epochs = 50
     chamber_epochs = 50
     lr = 1e-3
-    batch_size = 256
+    normalized_model_name = model_name.replace("-", "").replace("_", "").lower()
+    large_batch_models = {"stssdl", "timemixer"}
+    batch_size = 1024 if normalized_model_name in large_batch_models else 512
+    chamber_batch_size = 64 if normalized_model_name in large_batch_models else 4
 
     # =============================================
     # 1. Load chamber data
@@ -197,6 +232,8 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
             train_ids, test_ids = get_station_splits(
                 n_stations, scenario, chamber_x=chamber_x_all, test_region=test_region
             )
+            training_idx = train_ids
+            testing_idx = test_ids
         else:
             raise ValueError(f"Unknown scenario: {scenario}")
 
@@ -223,12 +260,12 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # =============================================
     # 4. Create model
     # =============================================
-    if model_name == 'LSTM':
-        model = LSTM(input_size, hidden_size, num_layers, output_size).to(device)
-    elif model_name == 'Transformer':
-        model = Transformer(input_size, hidden_size, num_layers, output_size).to(device)
-    else:
-        raise ValueError(f"Unknown model: {model_name}")
+    seq_len = train_chamber_x.shape[1]
+    pred_len = train_chamber_y.shape[1] if train_chamber_y.ndim > 1 else seq_len
+    model = create_baseline_model(
+        model_name, input_size, hidden_size, num_layers, output_size,
+        seq_len=seq_len, pred_len=pred_len,
+    ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Model: {model_name}, Parameters: {num_params / 1e6:.2f}M")
@@ -280,7 +317,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
         train_chamber_x, train_chamber_y,
         chamber_x_mean, chamber_x_std, chamber_y_mean, chamber_y_std
     )
-    train_loader = DataLoader(train_dataset, batch_size=4,
+    train_loader = DataLoader(train_dataset, batch_size=chamber_batch_size,
                               shuffle=True, num_workers=0, drop_last=False)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
@@ -326,7 +363,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
         test_chamber_x, test_chamber_y,
         chamber_x_mean, chamber_x_std, chamber_y_mean, chamber_y_std
     )
-    test_loader = DataLoader(test_dataset, batch_size=4,
+    test_loader = DataLoader(test_dataset, batch_size=chamber_batch_size,
                              shuffle=False, num_workers=0)
 
     all_preds = []
