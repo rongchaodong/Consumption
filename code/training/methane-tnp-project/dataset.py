@@ -28,9 +28,9 @@ class OOTGBatch:
     grid_mask: torch.Tensor  # (B, N_lat, N_lon) — True = valid land point
     vc: torch.Tensor   # (B, max_Nc) context valid mask
     vt: torch.Tensor   # (B, max_Nt) target valid mask
-    xc_grid_up10: torch.Tensor  # (B, N_lat, N_lon) temperature +10 degrees
-    xc_off_up10: torch.Tensor  # (B, max_Nc) temperature +10 degrees for station data
-    xt_up10: torch.Tensor  # (B, max_Nt) temperature +10 degrees for target stations
+    xc_grid_up10: Optional[torch.Tensor]  # (B, N_lat, N_lon) temperature +10 degrees
+    xc_off_up10: Optional[torch.Tensor]  # (B, max_Nc) temperature +10 degrees for station data
+    xt_up10: Optional[torch.Tensor]  # (B, max_Nt) temperature +10 degrees for target stations
 
 @dataclass
 class normalization_stats:
@@ -77,6 +77,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         spatial_fold: int = 0,                  # fold index for spatial k-fold split
         test_region: str = None,                 # region name for regional split: 'europe', 'asia', 'north_america', etc.
         normalization_stats: Optional[normalization_stats] = None,  # if provided, use these stats instead of computing from data
+        include_q10_inputs: bool = False,
     ):
         super().__init__()
 
@@ -95,6 +96,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.tem_input_vars = tem_input_vars
         self.temporal_task = temporal_task
         self.normalization_stats = normalization_stats
+        self.include_q10_inputs = include_q10_inputs
 
         # -------------------------------------------------------
         # 1. Load Chamber data (merge train + test)
@@ -472,12 +474,19 @@ class MethaneTNPDataGenerator(IterableDataset):
         vc = self._pad_mask_and_stack(vc_list, xc.shape[1])
         vt = self._pad_mask_and_stack(vt_list, xt.shape[1])
 
-        xc_grid_up10 = xc_grid.clone()
-        xc_grid_up10[:, :, :, 17] += 10 / self.tem_x_std[17]  # raise 10 degrees for the temperature variable (index 17 in original tem_x)
-        xc_off_up10 = xc.clone()
-        xc_off_up10[:, :, 17] += 10 / self.chamber_x_std[17]
-        xt_up10 = xt.clone()
-        xt_up10[:, :, 17] += 10 / self.chamber_x_std[17]
+        if self.include_q10_inputs:
+            if xc_grid.shape[-1] <= 17:
+                raise ValueError("Q10 inputs require the TAIR feature at index 17.")
+            xc_grid_up10 = xc_grid.clone()
+            xc_grid_up10[:, :, :, 17] += 10 / self.tem_x_std[17]  # raise 10 degrees for the temperature variable (index 17 in original tem_x)
+            xc_off_up10 = xc.clone()
+            xc_off_up10[:, :, 17] += 10 / self.chamber_x_std[17]
+            xt_up10 = xt.clone()
+            xt_up10[:, :, 17] += 10 / self.chamber_x_std[17]
+        else:
+            xc_grid_up10 = None
+            xc_off_up10 = None
+            xt_up10 = None
 
         return OOTGBatch(
             x=x,

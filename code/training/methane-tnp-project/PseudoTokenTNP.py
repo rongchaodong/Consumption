@@ -64,6 +64,7 @@ class MHCALayer(nn.Module):
         attn_out, _ = self.mhca(
             q_norm, kv_norm, kv_norm,
             key_padding_mask=key_padding_mask,
+            need_weights=False,
         )
         query = query + self.attn_dropout(attn_out)
         query = query + self.ffn_dropout(self.ffn(self.norm2(query)))
@@ -75,7 +76,14 @@ class TopKMultiHeadAttention(nn.Module):
     Custom Multi-Head Self-Attention with dynamic Top-K masking.
     Restricts attention to the most relevant K tokens to prevent weight dilution.
     """
-    def __init__(self, d_model: int, n_heads: int, k: int, dropout: float = 0.0):
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        k: int,
+        dropout: float = 0.0,
+        chunk_size: int = 256,
+    ):
         super().__init__()
         assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
         
@@ -83,6 +91,7 @@ class TopKMultiHeadAttention(nn.Module):
         self.n_heads = n_heads
         self.k = k
         self.d_k = d_model // n_heads
+        self.chunk_size = chunk_size
         
         # Linear projections for Query, Key, and Value
         self.q_proj = nn.Linear(d_model, d_model)
@@ -94,42 +103,55 @@ class TopKMultiHeadAttention(nn.Module):
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         # q, k, v shape: [Batch_size, Seq_len, d_model]
-        B, L, _ = q.shape
+        B, L_q, _ = q.shape
+        L_k = k.shape[1]
         
         # 1. Project and reshape into [Batch_size, n_heads, Seq_len, d_k]
-        q_states = self.q_proj(q).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
-        k_states = self.k_proj(k).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
-        v_states = self.v_proj(v).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
+        q_states = self.q_proj(q).view(B, L_q, self.n_heads, self.d_k).transpose(1, 2)
+        k_states = self.k_proj(k).view(B, L_k, self.n_heads, self.d_k).transpose(1, 2)
+        v_states = self.v_proj(v).view(B, L_k, self.n_heads, self.d_k).transpose(1, 2)
 
-        # 2. Compute scaled dot-product attention scores
-        # scores shape: [Batch_size, n_heads, Seq_len, Seq_len]
-        scores = torch.matmul(q_states, k_states.transpose(-2, -1)) / math.sqrt(self.d_k)
+        # Compute attention in query chunks so we never materialize the full
+        # (B, heads, L, L) matrix. This keeps the top-k path genuinely sparse.
+        scale = 1.0 / math.sqrt(self.d_k)
+        k_states_t = k_states.transpose(-2, -1)
+        context_chunks = []
+        chunk_size = min(self.chunk_size, L_q)
+        for start in range(0, L_q, chunk_size):
+            end = min(start + chunk_size, L_q)
+            q_chunk = q_states[:, :, start:end, :]
+            scores = torch.matmul(q_chunk, k_states_t) * scale
 
-        # 3. Apply Top-K masking to isolate critical spatial/temporal dependencies
-        if self.k < L:
-            # Retrieve the top-k values along the last dimension (key sequence length)
-            topk_values, _ = torch.topk(scores, self.k, dim=-1)
-            
-            # Isolate the k-th largest value to serve as the dynamic threshold
-            kth_value = topk_values[..., -1:]
-            
-            # Mask out scores that fall below the threshold
-            mask = scores < kth_value
-            scores = scores.masked_fill(mask, float('-inf'))
+            if self.k < L_k:
+                topk_scores, topk_idx = torch.topk(scores, self.k, dim=-1)
+                attn_weights = F.softmax(topk_scores, dim=-1)
+                attn_weights = self.dropout(attn_weights)
 
-        # 4. Apply softmax and dropout
-        attn_weights = F.softmax(scores, dim=-1)
-        attn_weights = self.dropout(attn_weights)
+                query_len = end - start
+                gather_idx = topk_idx.unsqueeze(-1).expand(
+                    -1, -1, -1, -1, self.d_k
+                )
+                selected_v = torch.gather(
+                    v_states.unsqueeze(2).expand(-1, -1, query_len, -1, -1),
+                    dim=3,
+                    index=gather_idx,
+                )
+                context = torch.sum(attn_weights.unsqueeze(-1) * selected_v, dim=-2)
+            else:
+                attn_weights = F.softmax(scores, dim=-1)
+                attn_weights = self.dropout(attn_weights)
+                context = torch.matmul(attn_weights, v_states)
+
+            context_chunks.append(context)
         
-        # 5. Compute the weighted sum of values
         # context shape: [Batch_size, n_heads, Seq_len, d_k]
-        context = torch.matmul(attn_weights, v_states)
+        context = torch.cat(context_chunks, dim=2)
         
         # 6. Recombine heads and project to original dimension
-        context = context.transpose(1, 2).contiguous().view(B, L, self.d_model)
+        context = context.transpose(1, 2).contiguous().view(B, L_q, self.d_model)
         output = self.out_proj(context)
         
-        return output, attn_weights
+        return output, None
 
 class MHSALayer(nn.Module):
     """Multi-Head Self-Attention block."""
@@ -217,10 +239,10 @@ class MHCAGridDecoder(nn.Module):
                 )
 
             batch_idx = (
-                torch.arange(num_batches)
+                torch.arange(num_batches, device=nearest_idx.device)
                 .unsqueeze(-1)
                 .unsqueeze(-1)
-                .repeat(1, nt, nearest_idx.shape[-1])
+                .expand(-1, nt, nearest_idx.shape[-1])
             )
 
             nearest_zc = zc_flat[
@@ -781,7 +803,23 @@ class SimpleODE(nn.Module):
 
 
 class PseudoTokenTNP(nn.Module):
-    def __init__(self, d_x=3, d_y=1, d_model=128, use_spatiotemporal_embedding=True, top_k = 50, top_k_neighbor = 1, driver_aware_search=False, use_driver_consistency=False, use_temporal=False, dropout: float = 0.2, q10_constraint=False, enable_ode=True, target_q10_contraint=False):
+    def __init__(
+        self,
+        d_x=3,
+        d_y=1,
+        d_model=128,
+        use_spatiotemporal_embedding=True,
+        top_k=50,
+        top_k_neighbor=1,
+        driver_aware_search=False,
+        use_driver_consistency=False,
+        use_temporal=False,
+        dropout: float = 0.2,
+        q10_constraint=False,
+        enable_ode=True,
+        target_q10_contraint=False,
+        grid_shape: Optional[Tuple[int, int]] = (32, 64),
+    ):
         super().__init__()
         self.use_driver_consistency = use_driver_consistency
         self.use_temporal = use_temporal
@@ -805,7 +843,13 @@ class PseudoTokenTNP(nn.Module):
         self.y_grid_encoder = MLP(grid_dim_y, d_model, dropout=dropout)
         self.xy_grid_encoder = MLP(2 * d_model, d_model, dropout=dropout)
 
-        self.grid_encoder = PseudoTokenGridEncoder(d_model=d_model, num_heads=8, num_layers=3, grid_shape=(32, 64), dropout=dropout)
+        self.grid_encoder = PseudoTokenGridEncoder(
+            d_model=d_model,
+            num_heads=8,
+            num_layers=3,
+            grid_shape=grid_shape,
+            dropout=dropout,
+        )
         
         self.MHSA_encoder = nn.ModuleList([
             MHSALayer(d_model, n_heads = 8, top_k=top_k, dropout=dropout) for _ in range(3) # num_layers = 3
@@ -942,7 +986,8 @@ class PseudoTokenTNP(nn.Module):
         zc_grid = unflatten_fn(zc_grid_flat)
 
         # decode to target locations
-        zt = self.decoder(xc_grid, zc_grid, xt, zt)
+        if xt.shape[1] > 0:
+            zt = self.decoder(xc_grid, zc_grid, xt, zt)
         if self.target_q10_contraint and xt_up10 is not None and xt.shape[1] > 0:
             xt_up10_encoded = self.x_encoder(xt_up10)
             if self.use_spatiotemporal_embedding:
@@ -1018,7 +1063,8 @@ class PseudoTokenTNP(nn.Module):
 
         # 4. decode to target locations
         # zt = zt[..., -xt.shape[-2] :, :]
-        zt = self.decoder(xc_grid, zc_grid, xt, zt)
+        if xt.shape[1] > 0:
+            zt = self.decoder(xc_grid, zc_grid, xt, zt)
         distribution = self.likehood(self.output_head(zt))
 
         if self.use_driver_consistency:

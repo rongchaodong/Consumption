@@ -12,15 +12,58 @@ parser = argparse.ArgumentParser(description="training model")
 parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
 parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, Transformer, iTransformer, TimeMixer, DUET, STSSDL, FlowMixer, TimeXer")
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
-parser.add_argument("--use_temporal", action="store_true", help="Enable temporal GRU in TNP")
+parser.add_argument("--use_temporal", action="store_true", help="Enable temporal state updates in TNP")
 parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
 parser.add_argument("--driver", action="store_true", help="Whether to include driver consistency loss in TNP")
 parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
-parser.add_argument("--q10", action="store_true", help="Whether to include a Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--q10", "--q10_grid", dest="q10", action="store_true", help="Whether to include a grid-level Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10_target", action="store_true", help="Whether to include a Q10 constraint on the target predictions in TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--grid_size", type=str, default="32x64", help="Pseudo-token grid size for TNP: e.g. 16x32, 32x64, 64x128, or full")
+parser.add_argument("--temporal_update", choices=("ode", "gru"), default="ode", help="Temporal state update used by TNP when --use_temporal is set")
+parser.add_argument("--batch_size", type=int, default=8, help="Override TNP batch size")
 parser.add_argument("--run_id", type=str, default=None, help="Optional run id used to isolate logs and checkpoints")
 args = parser.parse_args()
+if args.q10 and args.q10_target:
+    parser.error("--q10/--q10_grid and --q10_target are mutually exclusive")
+
+
+def parse_grid_size(grid_size: str):
+    normalized = grid_size.strip().lower()
+    if normalized == "full":
+        return None
+    if "x" in normalized:
+        parts = normalized.split("x")
+    elif "," in normalized:
+        parts = normalized.split(",")
+    else:
+        raise ValueError(f"Invalid grid size '{grid_size}'. Use HxW, H,W, or full.")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid grid size '{grid_size}'. Use HxW, H,W, or full.")
+    h, w = (int(part) for part in parts)
+    if h <= 0 or w <= 0:
+        raise ValueError(f"Grid size must be positive, got '{grid_size}'.")
+    return (h, w)
+
+
+def format_grid_size(grid_shape) -> str:
+    if grid_shape is None:
+        return "full"
+    return f"{grid_shape[0]}x{grid_shape[1]}"
+
+
+def reset_cuda_peak_memory(device: torch.device):
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def format_cuda_peak_memory(device: torch.device) -> str:
+    if device.type != "cuda":
+        return "GPU peak alloc/reserved: n/a"
+    allocated_gb = torch.cuda.max_memory_allocated(device) / 1024**3
+    reserved_gb = torch.cuda.max_memory_reserved(device) / 1024**3
+    return f"GPU peak alloc/reserved: {allocated_gb:.2f}/{reserved_gb:.2f} GB"
+
 
 def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'no_vars', fold: int = 0, use_temporal: bool = False):
     # =============================================
@@ -31,7 +74,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
     # Data
     samples_per_epoch = 128 if use_temporal else 256
-    batch_size = 2  
+    default_batch_size = 8
+    batch_size = args.batch_size or default_batch_size
 
     # Model
     if with_env == 'with_vars':
@@ -40,7 +84,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         d_x = 3            # (time, lat, lon) shared
     d_y = 1
     d_model = 128
-    coarse_grid_shape = (32, 64)
+    grid_shape = parse_grid_size(args.grid_size)
+    temporal_update = args.temporal_update
 
     # Training
     num_epochs = 100
@@ -50,20 +95,26 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     save_dir = os.environ.get("METHANE_CHECKPOINT_DIR", "./checkpoints")
     os.makedirs(save_dir, exist_ok=True)
     print("Loading data...")
+    print(f"Batch size: {batch_size}")
+    print(f"Grid size: {format_grid_size(grid_shape)}")
+    print(f"Temporal update: {temporal_update}")
+    logger.info(f"Batch size: {batch_size}")
+    logger.info(f"Grid size: {format_grid_size(grid_shape)}")
+    logger.info(f"Temporal update: {temporal_update}")
 
     # =============================================
     # Temporal Extrapolation
     # =============================================
     if scenario == 'temporal':
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=samples_per_epoch, batch_size=2,
+            samples_per_epoch=samples_per_epoch, batch_size=batch_size,
             year_range=(1979, 2026),   # training: 1979-2026 data for TEM
             tem_input_vars=slice(0, d_x),
             temporal_task='temporal_train',
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=2,
+            samples_per_epoch=256, batch_size=batch_size,
             year_range=(1979, 2026), 
             tem_input_vars=slice(0, d_x),
             temporal_task='temporal_test',
@@ -74,7 +125,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Spatial Random Split
         # =============================================
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=samples_per_epoch, batch_size=4,
+            samples_per_epoch=samples_per_epoch, batch_size=batch_size,
             temporal_task='spatial',
             spatial_split='random_train',
             spatial_seed=42,
@@ -83,7 +134,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
+            samples_per_epoch=256, batch_size=batch_size,
             temporal_task='spatial',
             spatial_split='random_test',
             spatial_seed=42,
@@ -96,7 +147,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         # Spatial Regional Split 
         # =============================================
         training_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=samples_per_epoch, batch_size=4,
+            samples_per_epoch=samples_per_epoch, batch_size=batch_size,
             temporal_task='spatial',
             spatial_split='region_train',
             test_region='europe',
@@ -104,7 +155,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
-            samples_per_epoch=256, batch_size=4,
+            samples_per_epoch=256, batch_size=batch_size,
             temporal_task='spatial',
             spatial_split='region_test',
             test_region='europe',
@@ -126,7 +177,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         top_k_neighbor=args.neighbor_k,
         q10_constraint=args.q10,
         target_q10_contraint=args.q10_target,
-        enable_ode=True,
+        enable_ode=temporal_update == "ode",
+        grid_shape=grid_shape,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -157,7 +209,30 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     print("Evaluation complete.")
     return rmse, r2
 
-def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
+def _temperature_up10(x: torch.Tensor, scale: float, feature_idx: int = 17) -> torch.Tensor:
+    if x.shape[-1] <= feature_idx:
+        raise ValueError("Q10 requires the TAIR feature at index 17. Run with --with_env.")
+    x_up10 = x.clone()
+    x_up10[..., feature_idx] += 10 / scale
+    return x_up10
+
+
+def _move_month_to_device(month_data, device):
+    return {
+        key: value.to(device, non_blocking=True) if isinstance(value, torch.Tensor) else value
+        for key, value in month_data.items()
+    }
+
+
+def sample_year_batch(
+    gen,
+    batch_size,
+    device,
+    min_pc=0.30,
+    max_pc=0.50,
+    include_q10_grid=False,
+    include_q10_target=False,
+):
     n_chamber = gen.n_chamber
 
     valid_sids_for_year = []
@@ -193,8 +268,10 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
         
         xc_grid = xg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
         yc_grid = yg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
-        xc_grid_up10 = xc_grid.clone()
-        xc_grid_up10[..., 17] += 10 / gen.tem_x_std[17]
+        xc_grid_up10 = (
+            _temperature_up10(xc_grid, gen.tem_x_std[17])
+            if include_q10_grid else None
+        )
 
         cx_month_all = gen.chamber_x[valid_sids_for_year, month, :]
         cy_month_all = gen.chamber_y[valid_sids_for_year, month]
@@ -213,8 +290,9 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
                 'xt': torch.zeros(batch_size, 0, d_x_feat, device=device),
                 'yt': torch.zeros(batch_size, 0, 1, device=device),
                 'vt': torch.zeros(batch_size, 0, dtype=torch.bool, device=device),
-                'xc_grid_up10': xc_grid_up10, 'xc_off_up10': torch.zeros(batch_size, 0, d_x_feat, device=device),
-                'xt_up10': torch.zeros(batch_size, 0, d_x_feat, device=device)
+                'xc_grid_up10': xc_grid_up10,
+                'xc_off_up10': torch.zeros(batch_size, 0, d_x_feat, device=device) if include_q10_grid else None,
+                'xt_up10': torch.zeros(batch_size, 0, d_x_feat, device=device) if include_q10_target else None,
             })
             continue
 
@@ -246,19 +324,27 @@ def sample_year_batch(gen, batch_size, device, min_pc=0.30, max_pc=0.50):
             
             batch_vt.append(torch.ones(n_target, dtype=torch.bool)) 
 
-        xc_off_up10 = torch.stack(batch_xc_off).clone().to(device)
-        xc_off_up10[..., 17] += 10 / gen.chamber_x_std[17]
-
-        xt_up10 = torch.stack(batch_xt).clone().to(device)
-        xt_up10[..., 17] += 10 / gen.chamber_x_std[17]
+        xc_off = torch.stack(batch_xc_off).to(device)
+        yc_off = torch.stack(batch_yc_off).to(device)
+        xt = torch.stack(batch_xt).to(device)
+        yt = torch.stack(batch_yt).to(device)
+        vt = torch.stack(batch_vt).to(device)
+        xc_off_up10 = (
+            _temperature_up10(xc_off, gen.chamber_x_std[17])
+            if include_q10_grid else None
+        )
+        xt_up10 = (
+            _temperature_up10(xt, gen.chamber_x_std[17])
+            if include_q10_target else None
+        )
         months_data.append({
             'xc_grid': xc_grid,
             'yc_grid': yc_grid,
-            'xc_off': torch.stack(batch_xc_off).to(device),
-            'yc_off': torch.stack(batch_yc_off).to(device),
-            'xt': torch.stack(batch_xt).to(device),
-            'yt': torch.stack(batch_yt).to(device),
-            'vt': torch.stack(batch_vt).to(device),
+            'xc_off': xc_off,
+            'yc_off': yc_off,
+            'xt': xt,
+            'yt': yt,
+            'vt': vt,
             'xc_grid_up10': xc_grid_up10,
             'xc_off_up10': xc_off_up10,
             'xt_up10': xt_up10,
@@ -277,6 +363,7 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
 
     for epoch in range(1, num_epochs + 1):
         model.train()
+        reset_cuda_peak_memory(device)
         epoch_loss = 0.0
         epoch_batches = 0
         t0 = time.time()
@@ -345,7 +432,10 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
             epoch_batches += 1
 
         avg_loss = epoch_loss / max(epoch_batches, 1)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         elapsed = time.time() - t0
+        memory_msg = format_cuda_peak_memory(device)
 
         scheduler.step()
         if epoch % log_interval == 0 or epoch == 1:
@@ -355,6 +445,7 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
                 f'Methane NLL: {main_nll.item():.4f} | '
                 f"Driver NLL: {driver_nll.item():.4f} | "
                 f"predicted methane NLL: {methane_nll.item():.4f} | "
+                f"{memory_msg} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
@@ -364,6 +455,7 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
                 f'Methane NLL: {main_nll.item():.4f} | '
                 f"Driver NLL: {driver_nll.item():.4f} | "
                 f"predicted methane NLL: {methane_nll.item():.4f} | "
+                f"{memory_msg} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
@@ -395,32 +487,47 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
     losses = []
     r2s = []
     rmses = []
+    storage_device = torch.device("cpu") if device.type == "cuda" else device
 
     for epoch in range(1, num_epochs + 1):
         model.train()
+        reset_cuda_peak_memory(device)
         epoch_loss = 0.0
         epoch_batches = 0
         t0 = time.time()
 
         for batch in range(n_batches_per_epoch):
-            # --- Sample a year-batch: list of 12 month-dicts ---
-            months_data = sample_year_batch(train_gen, batch_size, device)
+            # Keep the 12-month batch on CPU and move one month at a time.
+            months_data = sample_year_batch(
+                train_gen,
+                batch_size,
+                storage_device,
+                include_q10_grid=args.q10,
+                include_q10_target=args.q10_target,
+            )
+            total_valid = sum(bool(md['vt'].any().item()) for md in months_data)
+            if total_valid == 0:
+                print(f"Warning: epoch {epoch} batch {batch} - No valid targets in this batch. Skipping backward step.")
+                optimizer.zero_grad(set_to_none=True)
+                continue
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
             h = None # initial hidden state for each year
             z_current = None # initial latent embedding for each year (for potential Q10 constraint)
             q10_loss = torch.tensor(0.0, device=device) # initialize Q10 loss for this batch
-            total_nll = torch.tensor(0.0, device=device)
-            total_valid = 0
+            batch_nll = 0.0
 
             for month in range(12):
-                md = months_data[month]
+                md = _move_month_to_device(months_data[month], device)
+                months_data[month] = None
 
-                has_valid_targets = md['vt'].any()
+                has_valid_targets = bool(md['vt'].any().item())
                 with torch.amp.autocast('cuda'):
                     if z_current is not None:
                         z_current = z_current.detach()  # Detach to prevent gradients from flowing back through time indefinitely
+                    if h is not None:
+                        h = h.detach()
                     dist, driver_dist, methane_from_drivers, h, z_current, q10_loss = \
                         model.forward_single_month(
                             md['xc_grid'], md['yc_grid'],
@@ -462,29 +569,30 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                         driver_nll = torch.tensor(0.0)
                         methane_nll = torch.tensor(0.0)
                         nll = month_nll
-                    
+
                 if has_valid_targets:
-                    total_nll = total_nll + nll
-                    total_valid += 1
+                    scaled_nll = nll / total_valid
+                    scaler.scale(scaled_nll).backward()
+                    batch_nll += scaled_nll.detach().float().item()
 
-            # Average over months
-            if total_valid > 0:
-                nll = total_nll / max(total_valid, 1)
+                if z_current is not None:
+                    z_current = z_current.detach()
+                if h is not None:
+                    h = h.detach()
 
-                scaler.scale(nll).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
 
-                epoch_loss += nll.item()
-                epoch_batches += 1
-            else:
-                print(f"Warning: epoch {epoch} batch {batch} - No valid targets in this batch. Skipping backward step.")
-                optimizer.zero_grad()
+            epoch_loss += batch_nll
+            epoch_batches += 1
 
         avg_loss = epoch_loss / max(epoch_batches, 1)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         elapsed = time.time() - t0
+        memory_msg = format_cuda_peak_memory(device)
 
         scheduler.step()
         if epoch % log_interval == 0 or epoch == 1:
@@ -492,6 +600,7 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                 f"Epoch {epoch:4d}/{num_epochs} | "
                 f"NLL: {avg_loss:.4f} | "
                 f"q10_loss: {q10_loss:.4f} | "
+                f"{memory_msg} | "
                 f"Time: {elapsed:.1f}s | "
                 f"Batches: {epoch_batches}"
             )
@@ -499,6 +608,7 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
             f"Epoch {epoch:4d}/{num_epochs} | "
             f"NLL: {avg_loss:.4f} | "
             f"q10_loss: {q10_loss:.4f} | "
+            f"{memory_msg} | "
             f"Time: {elapsed:.1f}s | "
             f"Batches: {epoch_batches}"
         )
