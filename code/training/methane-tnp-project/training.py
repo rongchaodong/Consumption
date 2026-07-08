@@ -23,6 +23,7 @@ parser.add_argument("--grid_size", type=str, default="32x64", help="Pseudo-token
 parser.add_argument("--temporal_update", choices=("ode", "gru"), default="ode", help="Temporal state update used by TNP when --use_temporal is set")
 parser.add_argument("--batch_size", type=int, default=8, help="Override TNP batch size")
 parser.add_argument("--run_id", type=str, default=None, help="Optional run id used to isolate logs and checkpoints")
+parser.add_argument("--tem_y_input", action="store_true", help="Append same-grid TEM Y as an extra input feature for baseline models")
 args = parser.parse_args()
 if args.q10 and args.q10_target:
     parser.error("--q10/--q10_grid and --q10_target are mutually exclusive")
@@ -631,6 +632,7 @@ if __name__ == "__main__":
     scenario = args.task
     env_flag = "with_vars" if args.with_env else "no_vars"
     usetemporal_flag = "temporal" if args.use_temporal else "spatial_only"
+    tem_y_input_flag = "_tem_y_input" if args.tem_y_input else ""
     run_id = args.run_id or os.environ.get("METHANE_RUN_ID")
     log_dir = os.path.join("logs", run_id) if run_id else "logs"
     checkpoint_dir = os.path.join("checkpoints", run_id) if run_id else "checkpoints"
@@ -639,7 +641,7 @@ if __name__ == "__main__":
     os.environ["METHANE_CHECKPOINT_DIR"] = checkpoint_dir
 
     logging.basicConfig(
-        filename=os.path.join(log_dir, f"{args.model}_{scenario}_{env_flag}_{usetemporal_flag}.log") if scenario else os.path.join(log_dir, "training-unknown.log"),
+        filename=os.path.join(log_dir, f"{args.model}_{scenario}_{env_flag}_{usetemporal_flag}{tem_y_input_flag}.log") if scenario else os.path.join(log_dir, "training-unknown.log"),
         filemode="a",
         format="%(asctime)s - %(levelname)s - %(message)s",
         level=logging.INFO 
@@ -667,13 +669,19 @@ if __name__ == "__main__":
         from train_baseline import train_baseline
         logger.info(f"Training {model} on {scenario} scenario")
         if scenario == 'temporal':
-            train_baseline(logger=logger, scenario=scenario, model_name=model)
+            train_baseline(
+                logger=logger, scenario=scenario, model_name=model,
+                include_tem_y_input=args.tem_y_input,
+            )
         else:
             rmses = []
             r2s = []
             for fold in range(5):
                 logger.info(f"Starting fold {fold+1} for spatial scenario")
-                rmse, r2 = train_baseline(logger=logger, scenario=scenario, model_name=model, fold=fold)
+                rmse, r2 = train_baseline(
+                    logger=logger, scenario=scenario, model_name=model, fold=fold,
+                    include_tem_y_input=args.tem_y_input,
+                )
                 rmses.append(rmse)
                 r2s.append(r2)
             avg_rmse = np.mean(rmses)

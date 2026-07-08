@@ -12,6 +12,118 @@ def time_feature_to_year(time_val):
     year = 1950 + (month_total - 1) // 12
     return year
 
+def time_feature_to_year_month(time_val):
+    """Convert time feature to year and zero-based month index."""
+    month_total = np.rint(np.asarray(time_val)).astype(int)
+    year = 1950 + (month_total - 1) // 12
+    month = (month_total - 1) % 12
+    return year, month
+
+def _as_3d_feature_array(x: np.ndarray) -> np.ndarray:
+    if x.ndim == 2:
+        return x[..., None]
+    return x
+
+def build_tem_grid_lookup(tem_dir: str, reference_year: int = 1979):
+    """Build lookup tables from TEM raw point order to the regular half-degree grid."""
+    sample_x = np.load(os.path.join(tem_dir, f"input_{reference_year}.npy"))
+    lats = sample_x[:, 0, 1]
+    lons = sample_x[:, 0, 2]
+
+    unique_lats = np.arange(-55.5, 83.0 + 0.25, 0.5)
+    unique_lons = np.arange(-179.5, 179.0 + 0.25, 0.5)
+    n_lat = len(unique_lats)
+    n_lon = len(unique_lons)
+
+    lat_indices = np.round((lats - unique_lats[0]) / 0.5).astype(int)
+    lon_indices = np.round((lons - unique_lons[0]) / 0.5).astype(int)
+    lat_indices = np.clip(lat_indices, 0, n_lat - 1)
+    lon_indices = np.clip(lon_indices, 0, n_lon - 1)
+
+    grid_to_raw = np.full((n_lat, n_lon), -1, dtype=np.int64)
+    grid_to_raw[lat_indices, lon_indices] = np.arange(sample_x.shape[0])
+    valid_grid = grid_to_raw >= 0
+    return unique_lats, unique_lons, grid_to_raw, valid_grid
+
+def map_chamber_sites_to_tem_raw_indices(chamber_x_raw: np.ndarray, tem_dir: str, reference_year: int = 1979):
+    """Map each chamber sample to the nearest valid TEM grid point raw index."""
+    unique_lats, unique_lons, grid_to_raw, valid_grid = build_tem_grid_lookup(tem_dir, reference_year)
+    n_lat, n_lon = valid_grid.shape
+
+    station_lats = np.full(chamber_x_raw.shape[0], np.nan)
+    station_lons = np.full(chamber_x_raw.shape[0], np.nan)
+    for sid in range(chamber_x_raw.shape[0]):
+        for month in range(chamber_x_raw.shape[1]):
+            if not np.isnan(chamber_x_raw[sid, month, 1]):
+                station_lats[sid] = chamber_x_raw[sid, month, 1]
+                station_lons[sid] = chamber_x_raw[sid, month, 2]
+                break
+
+    lat_idx = np.round((station_lats - unique_lats[0]) / 0.5).astype(int)
+    lon_idx = np.round((station_lons - unique_lons[0]) / 0.5).astype(int)
+    lat_idx = np.clip(lat_idx, 0, n_lat - 1)
+    lon_idx = np.clip(lon_idx, 0, n_lon - 1)
+
+    raw_indices = grid_to_raw[lat_idx, lon_idx].copy()
+    missing = raw_indices < 0
+    if np.any(missing):
+        valid_lat_idx, valid_lon_idx = np.where(valid_grid)
+        valid_lats = unique_lats[valid_lat_idx]
+        valid_lons = unique_lons[valid_lon_idx]
+        for sid in np.where(missing)[0]:
+            distances = (valid_lats - station_lats[sid]) ** 2 + (valid_lons - station_lons[sid]) ** 2
+            nearest = np.argmin(distances)
+            raw_indices[sid] = grid_to_raw[valid_lat_idx[nearest], valid_lon_idx[nearest]]
+
+    if np.any(raw_indices < 0):
+        raise ValueError("Failed to map one or more chamber stations to valid TEM grid points.")
+    return raw_indices
+
+def get_chamber_tem_y_feature(
+    chamber_x_raw: np.ndarray,
+    tem_dir: str,
+    year_range: tuple = (1979, 2026),
+    reference_year: Optional[int] = None,
+) -> np.ndarray:
+    """Return TEM output y at each chamber sample's nearest TEM grid point and month."""
+    reference_year = year_range[0] if reference_year is None else reference_year
+    station_raw_indices = map_chamber_sites_to_tem_raw_indices(chamber_x_raw, tem_dir, reference_year)
+    years, months = time_feature_to_year_month(chamber_x_raw[:, :, 0])
+
+    min_year = int(np.nanmin(years))
+    max_year = int(np.nanmax(years))
+    if min_year < year_range[0] or max_year >= year_range[1]:
+        raise ValueError(
+            f"Chamber years [{min_year}, {max_year}] are outside TEM year_range {year_range}."
+        )
+
+    tem_y_feature = np.full(chamber_x_raw.shape[:2], np.nan, dtype=np.float32)
+    for year in np.unique(years):
+        year = int(year)
+        year_mask = years == year
+        row_idx, month_pos = np.where(year_mask)
+        tem_y = np.load(os.path.join(tem_dir, f"output_{year}.npy"))
+        tem_y_feature[row_idx, month_pos] = tem_y[station_raw_indices[row_idx], months[row_idx, month_pos]]
+
+    return tem_y_feature[..., None]
+
+def append_tem_y_to_chamber_inputs(
+    chamber_x_raw: np.ndarray,
+    tem_dir: str,
+    input_vars=slice(0, 3),
+    year_range: tuple = (1979, 2026),
+    reference_year: Optional[int] = None,
+) -> np.ndarray:
+    """Select chamber inputs and append the corresponding TEM grid y as the last feature."""
+    selected_x = _as_3d_feature_array(chamber_x_raw[:, :, input_vars])
+    tem_y_feature = get_chamber_tem_y_feature(
+        chamber_x_raw,
+        tem_dir,
+        year_range=year_range,
+        reference_year=reference_year,
+    )
+    return np.concatenate([selected_x, tem_y_feature], axis=-1)
+
 # ============================================================
 # Batch dataclass
 # ============================================================
@@ -78,6 +190,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         test_region: str = None,                 # region name for regional split: 'europe', 'asia', 'north_america', etc.
         normalization_stats: Optional[normalization_stats] = None,  # if provided, use these stats instead of computing from data
         include_q10_inputs: bool = False,
+        include_tem_y_input: bool = False,
     ):
         super().__init__()
 
@@ -97,6 +210,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         self.temporal_task = temporal_task
         self.normalization_stats = normalization_stats
         self.include_q10_inputs = include_q10_inputs
+        self.include_tem_y_input = include_tem_y_input
 
         # -------------------------------------------------------
         # 1. Load Chamber data (merge train + test)
@@ -117,23 +231,23 @@ class MethaneTNPDataGenerator(IterableDataset):
             self.chamber_y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
         else:
             raise ValueError(f"Invalid temporal_task: {self.temporal_task}. Must be 'temporal_train', 'temporal_test', or specify spatial_split/station_indices for spatial extrapolation.")
-        self.chamber_x = self.chamber_x[:, :, self.tem_input_vars]  # how many drivers are used, default is 3 (time, lat, lon)
+        self.chamber_x_raw = self.chamber_x
 
-        print(f"Chamber data loaded: {self.chamber_x.shape}, {self.chamber_y.shape}")
+        print(f"Chamber raw data loaded: {self.chamber_x_raw.shape}, {self.chamber_y.shape}")
 
         # -------------------------------------------------------
         # 1b. Filter chamber stations by spatial split if needed
         # -------------------------------------------------------
-        all_n_stations = self.chamber_x.shape[0]
+        all_n_stations = self.chamber_x_raw.shape[0]
 
         # Get lat/lon for each datapoint (first valid month)
         station_lats = np.full(all_n_stations, np.nan)
         station_lons = np.full(all_n_stations, np.nan)
         for sid in range(all_n_stations):
             for m in range(12):
-                if not np.isnan(self.chamber_x[sid, m, 1]):
-                    station_lats[sid] = self.chamber_x[sid, m, 1]
-                    station_lons[sid] = self.chamber_x[sid, m, 2]
+                if not np.isnan(self.chamber_x_raw[sid, m, 1]):
+                    station_lats[sid] = self.chamber_x_raw[sid, m, 1]
+                    station_lons[sid] = self.chamber_x_raw[sid, m, 2]
                     break
 
         # Define region boundaries
@@ -149,9 +263,9 @@ class MethaneTNPDataGenerator(IterableDataset):
         if spatial_split is not None:
             if 'random' in spatial_split:
                 sample_sites = []
-                for i in range(len(self.chamber_x)):
-                    lat = self.chamber_x[i, 0, 1]
-                    lon = self.chamber_x[i, 0, 2]
+                for i in range(len(self.chamber_x_raw)):
+                    lat = self.chamber_x_raw[i, 0, 1]
+                    lon = self.chamber_x_raw[i, 0, 2]
                     sample_sites.append(f"{lat:.4f}_{lon:.4f}")
                 
                 unique_sites = sorted(set(sample_sites))
@@ -165,8 +279,8 @@ class MethaneTNPDataGenerator(IterableDataset):
                 train_site_set = set(train_idx.tolist())
                 test_site_set = set(test_idx.tolist())
                 
-                train_mask = np.array([sample_site_ids[i] in train_site_set for i in range(len(self.chamber_x))])
-                test_mask = np.array([sample_site_ids[i] in test_site_set for i in range(len(self.chamber_x))])
+                train_mask = np.array([sample_site_ids[i] in train_site_set for i in range(len(self.chamber_x_raw))])
+                test_mask = np.array([sample_site_ids[i] in test_site_set for i in range(len(self.chamber_x_raw))])
 
                 train_sites = set(np.array(unique_sites)[train_idx])
                 test_sites = set(np.array(unique_sites)[test_idx])
@@ -198,16 +312,16 @@ class MethaneTNPDataGenerator(IterableDataset):
             else:
                 raise ValueError(f"Unknown spatial_split: {spatial_split}")
 
-            self.chamber_x = self.chamber_x[keep_idx]
+            self.chamber_x_raw = self.chamber_x_raw[keep_idx]
             self.chamber_y = self.chamber_y[keep_idx]
 
         # If explicit station_indices provided, override
         if station_indices is not None:
-            self.chamber_x = self.chamber_x[station_indices]
+            self.chamber_x_raw = self.chamber_x_raw[station_indices]
             self.chamber_y = self.chamber_y[station_indices]
             print(f"Using {len(station_indices)} specified station indices")
 
-        self.n_chamber = self.chamber_x.shape[0]
+        self.n_chamber = self.chamber_x_raw.shape[0]
         print(f"Final chamber datapoints: {self.n_chamber}")
         
         self.year_start = year_range[0]
@@ -274,7 +388,20 @@ class MethaneTNPDataGenerator(IterableDataset):
             self.tem_x[yr, lat_indices, lon_indices, :, :] = tem_x_raw[yr, :, :, self.tem_input_vars]
             self.tem_y[yr, lat_indices, lon_indices, :] = tem_y_raw[yr, :, :]
 
+        if self.include_tem_y_input:
+            self.tem_x = np.concatenate([self.tem_x, self.tem_y[..., None]], axis=-1)
+            self.chamber_x = append_tem_y_to_chamber_inputs(
+                self.chamber_x_raw,
+                tem_dir,
+                input_vars=self.tem_input_vars,
+                year_range=year_range,
+            )
+            n_input_vars = self.tem_x.shape[-1]
+        else:
+            self.chamber_x = _as_3d_feature_array(self.chamber_x_raw[:, :, self.tem_input_vars])
+
         print(f"TEM 2D grid: x={self.tem_x.shape}, y={self.tem_y.shape}")
+        print(f"Final chamber inputs: {self.chamber_x.shape}")
 
         # -------------------------------------------------------
         # 3. Compute normalization stats

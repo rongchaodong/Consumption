@@ -8,6 +8,7 @@ import time
 from torch.utils.data import Dataset, DataLoader
 from sklearn.metrics import r2_score, mean_squared_error
 from config import make_baseline_config
+from dataset import append_tem_y_to_chamber_inputs
 from utils import spatial_kfold_split
 
 BASELINE_DIR = os.path.join(os.path.dirname(__file__), "baseline")
@@ -47,14 +48,24 @@ class BaselineDataset(Dataset):
         return self.X[idx], self.Y[idx], self.valid[idx]
 
 
-def prepare_tem_data(tem_dir, year_range = (1979, 2026), input_vars=slice(0, 3)):
+def _as_3d_feature_array(x):
+    if x.ndim == 2:
+        return x[..., None]
+    return x
+
+
+def prepare_tem_data(tem_dir, year_range = (1979, 2026), input_vars=slice(0, 3),
+                     include_tem_y_input=False):
     """Load TEM data and flatten to (N_points, 12, V) format"""
     all_x = []
     all_y = []
     for year in range(year_range[0], year_range[1]):
         xi = np.load(os.path.join(tem_dir, f"input_{year}.npy"))   # (N_grid, 12, V)
         yi = np.load(os.path.join(tem_dir, f"output_{year}.npy"))  # (N_grid, 12)
-        all_x.append(xi[:, :, input_vars])
+        xi = _as_3d_feature_array(xi[:, :, input_vars])
+        if include_tem_y_input:
+            xi = np.concatenate([xi, yi[..., None]], axis=-1)
+        all_x.append(xi)
         all_y.append(yi)
 
     # (N_years, N_grid, 12, V)
@@ -71,7 +82,22 @@ def prepare_tem_data(tem_dir, year_range = (1979, 2026), input_vars=slice(0, 3))
     return X, Y, x_mean, x_std, y_mean, y_std
 
 
-def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3), scenario='temporal'):
+def _select_chamber_inputs(chamber_x_raw, input_vars, include_tem_y_input, tem_dir, tem_year_range):
+    if include_tem_y_input:
+        if tem_dir is None:
+            raise ValueError("tem_dir is required when include_tem_y_input=True")
+        return append_tem_y_to_chamber_inputs(
+            chamber_x_raw,
+            tem_dir,
+            input_vars=input_vars,
+            year_range=tem_year_range,
+        )
+    return _as_3d_feature_array(chamber_x_raw[:, :, input_vars])
+
+
+def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 3),
+                         scenario='temporal', tem_dir=None, tem_year_range=(1979, 2026),
+                         include_tem_y_input=False, return_raw=False):
     """Load Chamber data, optionally filtered by station_indices"""
     train_x = np.load(os.path.join(chamber_dir, "train_data_x.npy"))
     train_y = np.load(os.path.join(chamber_dir, "train_data_y.npy"))
@@ -79,15 +105,34 @@ def prepare_chamber_data(chamber_dir, station_indices=None, input_vars=slice(0, 
     test_y = np.load(os.path.join(chamber_dir, "test_data_y.npy"))
 
     if scenario == 'temporal':
-        return train_x[:, :, input_vars], train_y, test_x[:, :, input_vars], test_y
+        if include_tem_y_input:
+            all_x = np.concatenate([train_x, test_x], axis=0)
+            all_inputs = _select_chamber_inputs(
+                all_x, input_vars, include_tem_y_input, tem_dir, tem_year_range
+            )
+            train_inputs = all_inputs[:train_x.shape[0]]
+            test_inputs = all_inputs[train_x.shape[0]:]
+        else:
+            train_inputs = _select_chamber_inputs(
+                train_x, input_vars, include_tem_y_input, tem_dir, tem_year_range
+            )
+            test_inputs = _select_chamber_inputs(
+                test_x, input_vars, include_tem_y_input, tem_dir, tem_year_range
+            )
+        return train_inputs, train_y, test_inputs, test_y
     else: # for spatial
-        X = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
+        X_raw = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
         Y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
 
     if station_indices is not None:
-        X = X[station_indices]
+        X_raw = X_raw[station_indices]
         Y = Y[station_indices]
 
+    X = _select_chamber_inputs(
+        X_raw, input_vars, include_tem_y_input, tem_dir, tem_year_range
+    )
+    if return_raw:
+        return X, Y, X_raw
     return X, Y
 
 
@@ -166,7 +211,8 @@ def create_baseline_model(model_name, input_size, hidden_size, num_layers, outpu
 def train_baseline(logger, scenario='temporal', model_name='LSTM',
                    chamber_dir="../../../data_processed/chamber/all/",
                    tem_dir="../../../data_processed/TEM/full/",
-                   test_region='europe', fold=0):
+                   test_region='europe', fold=0,
+                   include_tem_y_input=False):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     save_dir = os.environ.get("METHANE_CHECKPOINT_DIR", "./checkpoints")
@@ -174,7 +220,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
     # Hyperparams
     default_input_vars = slice(3, 20)  # Use all 17 driver vars by default
-    input_size = default_input_vars.stop - default_input_vars.start   # (time, lat, lon) + 17 vars
+    tem_year_range = (1979, 2026)
     hidden_size = 128
     num_layers = 3
     output_size = 1
@@ -191,17 +237,23 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     # =============================================
     if scenario == 'temporal':
         train_chamber_x, train_chamber_y, test_chamber_x, test_chamber_y = prepare_chamber_data(
-            chamber_dir, input_vars=default_input_vars, scenario=scenario
+            chamber_dir, input_vars=default_input_vars, scenario=scenario,
+            tem_dir=tem_dir, tem_year_range=tem_year_range,
+            include_tem_y_input=include_tem_y_input,
         )
     else:
-        chamber_x_all, chamber_y_all = prepare_chamber_data(chamber_dir, input_vars=default_input_vars, scenario='spatial')
+        chamber_x_all, chamber_y_all, chamber_x_raw_all = prepare_chamber_data(
+            chamber_dir, input_vars=default_input_vars, scenario='spatial',
+            tem_dir=tem_dir, tem_year_range=tem_year_range,
+            include_tem_y_input=include_tem_y_input, return_raw=True,
+        )
         n_stations = chamber_x_all.shape[0]
 
         if scenario == 'spatial_random':
             sample_sites = []
             for i in range(n_stations):
-                lat = chamber_x_all[i, 0, 1]
-                lon = chamber_x_all[i, 0, 2]
+                lat = chamber_x_raw_all[i, 0, 1]
+                lon = chamber_x_raw_all[i, 0, 2]
                 sample_sites.append(f"{lat:.4f}_{lon:.4f}")
             
             unique_sites = sorted(set(sample_sites))
@@ -230,17 +282,21 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     
         elif scenario == 'spatial_region':
             train_ids, test_ids = get_station_splits(
-                n_stations, scenario, chamber_x=chamber_x_all, test_region=test_region
+                n_stations, scenario, chamber_x=chamber_x_raw_all, test_region=test_region
             )
             training_idx = train_ids
             testing_idx = test_ids
         else:
             raise ValueError(f"Unknown scenario: {scenario}")
 
-        train_chamber_x = chamber_x_all[training_idx][:, :, default_input_vars]
+        train_chamber_x = chamber_x_all[training_idx]
         train_chamber_y = chamber_y_all[training_idx]
-        test_chamber_x = chamber_x_all[testing_idx][:, :, default_input_vars]
+        test_chamber_x = chamber_x_all[testing_idx]
         test_chamber_y = chamber_y_all[testing_idx]
+
+    input_size = train_chamber_x.shape[-1]
+    setting_suffix = "_tem_y_input" if include_tem_y_input else ""
+    logger.info(f"Input size: {input_size} | include_tem_y_input={include_tem_y_input}")
 
     # =============================================
     # 3. Compute normalization stats 
@@ -253,10 +309,6 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     chamber_y_mean = np.nanmean(cy_flat).astype(np.float32)
     chamber_y_std = (np.nanstd(cy_flat) + 1e-8).astype(np.float32)
 
-    tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std = prepare_tem_data(tem_dir, input_vars=default_input_vars)
-    tem_dataset = BaselineDataset(tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std)
-    tem_loader = DataLoader(tem_dataset, batch_size=batch_size, shuffle=True,
-                            num_workers=0, drop_last=True)
     # =============================================
     # 4. Create model
     # =============================================
@@ -270,49 +322,68 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Model: {model_name}, Parameters: {num_params / 1e6:.2f}M")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
-    criterion = nn.MSELoss()
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=tem_epochs, eta_min=1e-5)
+    chamber_ckpt_path = os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}{setting_suffix}.pt")
 
-    logger.info("Phase 1: Pretraining on TEM data...")
+    if include_tem_y_input:
+        logger.info("Skipping TEM pretraining because TEM Y is included as an input feature.")
+    else:
+        tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std = prepare_tem_data(
+            tem_dir,
+            year_range=tem_year_range,
+            input_vars=default_input_vars,
+            include_tem_y_input=False,
+        )
+        if tem_x.shape[-1] != input_size:
+            raise ValueError(f"TEM input size {tem_x.shape[-1]} does not match chamber input size {input_size}.")
+        tem_dataset = BaselineDataset(tem_x, tem_y, tem_x_mean, tem_x_std, tem_y_mean, tem_y_std)
+        tem_loader = DataLoader(tem_dataset, batch_size=batch_size, shuffle=True,
+                                num_workers=0, drop_last=True)
 
-    for epoch in range(1, tem_epochs + 1):
-        model.train()
-        epoch_loss = 0
-        n_batches = 0
-        for bx, by, bv in tem_loader:
-            bx, by, bv = bx.to(device), by.to(device), bv.to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=tem_epochs, eta_min=1e-5)
 
-            _, pred = model(bx)  # pred: (B, 12)
+        logger.info("Phase 1: Pretraining on TEM data...")
 
-            # Masked loss
-            loss = ((pred - by) ** 2 * bv).sum() / bv.sum().clamp(min=1)
+        for epoch in range(1, tem_epochs + 1):
+            model.train()
+            epoch_loss = 0
+            n_batches = 0
+            for bx, by, bv in tem_loader:
+                bx, by, bv = bx.to(device), by.to(device), bv.to(device)
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                _, pred = model(bx)  # pred: (B, 12)
 
-            epoch_loss += loss.item()
-            n_batches += 1
+                # Masked loss
+                loss = ((pred - by) ** 2 * bv).sum() / bv.sum().clamp(min=1)
 
-        avg_loss = epoch_loss / max(n_batches, 1)
-        
-        scheduler.step()
-        if epoch % 10 == 0 or epoch == 1:
-            logger.info(f"  TEM Epoch {epoch}/{tem_epochs} | Loss: {avg_loss:.6f}")
-    # Save last epoch model
-    torch.save(model.state_dict(), os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt"))
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
 
-    # Load best TEM checkpoint
-    model.load_state_dict(torch.load(
-        os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt"),
-        map_location=device, weights_only=True
-    ))
+                epoch_loss += loss.item()
+                n_batches += 1
+
+            avg_loss = epoch_loss / max(n_batches, 1)
+            
+            scheduler.step()
+            if epoch % 10 == 0 or epoch == 1:
+                logger.info(f"  TEM Epoch {epoch}/{tem_epochs} | Loss: {avg_loss:.6f}")
+
+        # Save and reload last TEM epoch model before chamber fine-tuning.
+        tem_ckpt_path = os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}_tem.pt")
+        torch.save(model.state_dict(), tem_ckpt_path)
+        model.load_state_dict(torch.load(
+            tem_ckpt_path,
+            map_location=device, weights_only=True
+        ))
 
     # =============================================
     # 6. Phase 2: Fine-tune on Chamber train set
     # =============================================
-    logger.info("Phase 2: Fine-tuning on Chamber training data...")
+    if include_tem_y_input:
+        logger.info("Phase 1: Training on Chamber training data...")
+    else:
+        logger.info("Phase 2: Fine-tuning on Chamber training data...")
     train_dataset = BaselineDataset(
         train_chamber_x, train_chamber_y,
         chamber_x_mean, chamber_x_std, chamber_y_mean, chamber_y_std
@@ -347,14 +418,14 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
         if epoch % 10 == 0 or epoch == 1:
             logger.info(f"  Chamber Epoch {epoch}/{chamber_epochs} | Loss: {avg_loss:.6f}")
     # Save last epoch model
-    torch.save(model.state_dict(), os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}.pt"))
+    torch.save(model.state_dict(), chamber_ckpt_path)
 
     # =============================================
     # 7. Evaluate on test set
     # =============================================
     logger.info("Evaluating on test set...")
     model.load_state_dict(torch.load(
-        os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}.pt"),
+        chamber_ckpt_path,
         map_location=device, weights_only=True
     ))
     model.eval()
@@ -398,14 +469,14 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     r2 = r2_score(trues_flat, preds_flat)
 
     logger.info(f"{'='*50}")
-    logger.info(f"Test Results ({model_name} on {scenario})")
+    logger.info(f"Test Results ({model_name} on {scenario}{setting_suffix})")
     logger.info(f"{'='*50}")
     logger.info(f"R²:    {r2:.4f}")
     logger.info(f"RMSE:  {rmse:.4f}")
     logger.info(f"NRMSE: {nrmse:.4f}")
     logger.info(f"Valid test points: {mask.sum()}")
 
-    print(f"\nTest Results ({model_name} on {scenario})")
+    print(f"\nTest Results ({model_name} on {scenario}{setting_suffix})")
     print(f"R²:    {r2:.4f}")
     print(f"RMSE:  {rmse:.4f}")
     print(f"NRMSE: {nrmse:.4f}")
