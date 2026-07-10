@@ -4,6 +4,9 @@ import torch
 from torch.utils.data import IterableDataset
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
+
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), "matplotlib"))
+
 from utils import spatial_kfold_split
 
 def time_feature_to_year(time_val):
@@ -180,7 +183,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         chamber_dir: str = "../../../data_processed/chamber/all/",
         tem_dir: str = "../../../data_processed/TEM/full/",
         tem_input_vars: slice = slice(0, 3),  # first 3 vars: time, lat, lon
-        temporal_task: str = 'temporal_train',  # 'temporal_train', 'temporal_test'
+        temporal_task: str = 'temporal_train',  # 'temporal_train', 'temporal_test', 'all'
         # === Experiment split settings ===
         year_range: tuple = (1979, 2026),       # TEM year range [start, end)
         station_indices: np.ndarray = None,      # if provided, only use these station indices
@@ -226,11 +229,14 @@ class MethaneTNPDataGenerator(IterableDataset):
         elif self.temporal_task == 'temporal_test':
             self.chamber_x = test_x
             self.chamber_y = test_y
+        elif self.temporal_task == 'all':
+            self.chamber_x = np.concatenate([train_x, test_x], axis=0)
+            self.chamber_y = np.concatenate([train_y, test_y], axis=0)
         elif spatial_split is not None or station_indices is not None: # spatial extrapolation, spilt is applied later
             self.chamber_x = np.concatenate([train_x, test_x], axis=0)  # (N, 12, V)
             self.chamber_y = np.concatenate([train_y, test_y], axis=0)   # (N, 12)
         else:
-            raise ValueError(f"Invalid temporal_task: {self.temporal_task}. Must be 'temporal_train', 'temporal_test', or specify spatial_split/station_indices for spatial extrapolation.")
+            raise ValueError(f"Invalid temporal_task: {self.temporal_task}. Must be 'temporal_train', 'temporal_test', 'all', or specify spatial_split/station_indices for spatial extrapolation.")
         self.chamber_x_raw = self.chamber_x
 
         print(f"Chamber raw data loaded: {self.chamber_x_raw.shape}, {self.chamber_y.shape}")
@@ -407,7 +413,7 @@ class MethaneTNPDataGenerator(IterableDataset):
         # 3. Compute normalization stats
         # -------------------------------------------------------
         # Chamber x stats
-        if 'train' in self.temporal_task or (spatial_split is not None and 'train' in spatial_split):
+        if 'train' in self.temporal_task or self.temporal_task == 'all' or (spatial_split is not None and 'train' in spatial_split):
             cx_flat = self.chamber_x.reshape(-1, self.chamber_x.shape[-1])
             self.chamber_x_mean = np.nanmean(cx_flat, axis=0).astype(np.float32)
             self.chamber_x_std = (np.nanstd(cx_flat, axis=0) + 1e-8).astype(np.float32)

@@ -197,7 +197,7 @@ class MHCAGridDecoder(nn.Module):
         self.roll_dims = roll_dims
         self.spatial_dims = spatial_dims
         self.driver_aware_search = driver_aware_search
-        self.driver_dims = 17
+        self.driver_dims = len(spatial_dims) if driver_aware_search and spatial_dims is not None else 17
 
         self.projection = nn.Linear(self.driver_dims, self.driver_dims) if driver_aware_search and spatial_dims is not None and len(spatial_dims) > 4 else None
 
@@ -218,8 +218,8 @@ class MHCAGridDecoder(nn.Module):
                 spatial_dims_list = list(self.spatial_dims)
 
                 if len(spatial_dims_list) > 4:
-                    grid_feats = xc_flat[..., 3:20]  # (B, M, len(spatial_dims))
-                    target_feats = xt[..., 3:20]  # (B, Nt, len(spatial_dims))
+                    grid_feats = xc_flat[..., spatial_dims_list]  # (B, M, len(spatial_dims))
+                    target_feats = xt[..., spatial_dims_list]  # (B, Nt, len(spatial_dims))
                     grid_feats = self.projection(grid_feats)
                     target_feats = self.projection(target_feats)
                 else:
@@ -830,12 +830,34 @@ class PseudoTokenTNP(nn.Module):
         self.x_encoder_dropout = nn.Dropout(dropout)
         self.q10_constraint = q10_constraint
         self.target_q10_contraint = target_q10_contraint
+        self.d_x = d_x
+        self.driver_input_dim = max(0, d_x - 3)
         # encoding: point-wise MLP model
         if use_spatiotemporal_embedding:
             from MLPs import SpatioTemporalEmbedding
             self.x_encoder = SpatioTemporalEmbedding(d_model=d_model)
+            if self.driver_input_dim > 0:
+                self.driver_x_encoder = MLP(
+                    self.driver_input_dim,
+                    d_model,
+                    hidden_dim=d_model,
+                    layers=2,
+                    dropout=dropout,
+                )
+                self.x_fusion = MLP(
+                    2 * d_model,
+                    d_model,
+                    hidden_dim=d_model,
+                    layers=2,
+                    dropout=dropout,
+                )
+            else:
+                self.driver_x_encoder = None
+                self.x_fusion = None
         else:
             self.x_encoder = MLP(d_x, d_model, dropout=dropout)
+            self.driver_x_encoder = None
+            self.x_fusion = None
         self.y_encoder = MLP(d_y + 1, d_model, dropout=dropout)
         self.xy_encoder = MLP(2 * d_model, d_model, dropout=dropout)
         # TODO:define gridded y's dim
@@ -877,7 +899,7 @@ class PseudoTokenTNP(nn.Module):
         # testing: try all 17 drivers with a linear projection: no good
         # try with topk: k = 2, 3, 4: no good..., which is reasonable
         if driver_aware_search:
-            spatial_dims = tuple(range(3, 20))
+            spatial_dims = tuple(range(3, d_x)) if d_x > 17 else tuple(range(d_x))
             self.decoder = MHCAGridDecoder(self.mhca_layers, top_k_ctot=top_k_neighbor, spatial_dims=spatial_dims, driver_aware_search=driver_aware_search)
         else:
             # spatial_dims = (1, 2)  # lat, lon
@@ -889,29 +911,52 @@ class PseudoTokenTNP(nn.Module):
             self.temporal_gru = TemporalGridGRU(d_model, num_layers=1)
 
         self.q10_decider = 12 # lat, lon, static features
+        self.q10_feature_slice = slice(1, 13) if d_x > 17 else slice(0, 12)
         self.q10_generator = MLP(self.q10_decider, 1, hidden_dim=d_model, layers=2, dropout=dropout)
 
         self.enable_ode = enable_ode
         if self.enable_ode:
             self.ode_func = SimpleODE(d_model)
 
+    def encode_x(self, x: torch.Tensor) -> torch.Tensor:
+        x_encoded = self.x_encoder(x)
+
+        if self.use_spatiotemporal_embedding and self.driver_x_encoder is not None:
+            if x.shape[-1] < 3 + self.driver_input_dim:
+                raise ValueError(
+                    f"Expected at least {3 + self.driver_input_dim} input features, "
+                    f"got {x.shape[-1]}."
+                )
+            driver_features = x[..., 3:3 + self.driver_input_dim]
+            driver_encoded = self.driver_x_encoder(driver_features)
+            x_encoded = self.x_fusion(torch.cat((x_encoded, driver_encoded), dim=-1))
+
+        if self.use_spatiotemporal_embedding:
+            x_encoded = self.x_encoder_dropout(x_encoded)
+        return x_encoded
+
+    def select_q10_features(self, x: torch.Tensor) -> torch.Tensor:
+        q10_features = x[..., self.q10_feature_slice]
+        if q10_features.shape[-1] != self.q10_decider:
+            raise ValueError(
+                f"Q10 requires {self.q10_decider} auxiliary input features, "
+                f"got {q10_features.shape[-1]} from input dimension {x.shape[-1]}."
+            )
+        return q10_features
+
     def forward_single_month(self, xc_grid, yc_grid, xc_off, yc_off, xt, h_prev=None, xc_grid_up10=None, xc_off_up10=None, z_prev=None, xt_up10=None):
         yc_off, yt = preprocess_observations(xt, yc_off)
         
         # point-wise encoding for xc, xt, yc, yt, xc_grid, yc_grid
         x = torch.cat((xc_off, xt), dim=1)
-        x_encoded = self.x_encoder(x)
-        if self.use_spatiotemporal_embedding:
-            x_encoded = self.x_encoder_dropout(x_encoded)
+        x_encoded = self.encode_x(x)
         xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
 
         y = torch.cat((yc_off, yt), dim=1)
         y_encoded = self.y_encoder(y)
         yc_encoded, yt_encoded = y_encoded.split((yc_off.shape[1], yt.shape[1]), dim=1)
 
-        xc_grid_encoded = self.x_encoder(xc_grid)
-        if self.use_spatiotemporal_embedding:
-            xc_grid_encoded = self.x_encoder_dropout(xc_grid_encoded)
+        xc_grid_encoded = self.encode_x(xc_grid)
         yc_grid_encoded = self.y_grid_encoder(yc_grid)
 
         zc = torch.cat((xc_encoded, yc_encoded), dim=-1)
@@ -937,11 +982,8 @@ class PseudoTokenTNP(nn.Module):
         q10_loss = zc_grid.new_tensor(0.0)
         # z_current = zc_grid
         if self.q10_constraint and xc_grid_up10 is not None and xc_off_up10 is not None and z_prev is not None:
-            xc_grid_up10_encoded = self.x_encoder(xc_grid_up10)
-            xc_off_up10_encoded = self.x_encoder(xc_off_up10)
-            if self.use_spatiotemporal_embedding:
-                xc_grid_up10_encoded = self.x_encoder_dropout(xc_grid_up10_encoded)
-                xc_off_up10_encoded = self.x_encoder_dropout(xc_off_up10_encoded)
+            xc_grid_up10_encoded = self.encode_x(xc_grid_up10)
+            xc_off_up10_encoded = self.encode_x(xc_off_up10)
             zc_up10 = torch.cat((xc_off_up10_encoded, yc_encoded), dim=-1)
             zc_grid_up10 = torch.cat((xc_grid_up10_encoded, yc_grid_encoded), dim=-1)
             zc_up10 = self.xy_encoder(zc_up10)
@@ -954,7 +996,7 @@ class PseudoTokenTNP(nn.Module):
                     zc_grid_up10_flat, _ = self.temporal_gru(zc_grid_up10_flat, h_prev)
                     zc_grid_up10 = unflatten_fn(zc_grid_up10_flat) # z_t(T+10)
             
-            q10_grid = self.q10_generator(xc_grid[:, :, :, 1:13])  # (B, 32, 64, 1)
+            q10_grid = self.q10_generator(self.select_q10_features(xc_grid))  # (B, 32, 64, 1)
             q10_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_grid)
 
             if self.enable_ode:
@@ -989,15 +1031,13 @@ class PseudoTokenTNP(nn.Module):
         if xt.shape[1] > 0:
             zt = self.decoder(xc_grid, zc_grid, xt, zt)
         if self.target_q10_contraint and xt_up10 is not None and xt.shape[1] > 0:
-            xt_up10_encoded = self.x_encoder(xt_up10)
-            if self.use_spatiotemporal_embedding:
-                xt_up10_encoded = self.x_encoder_dropout(xt_up10_encoded)
+            xt_up10_encoded = self.encode_x(xt_up10)
             zt_up10 = torch.cat((xt_up10_encoded, yt_encoded), dim=-1)
             zt_up10 = self.xy_encoder(zt_up10)
 
             zt_up10 = self.decoder(xc_grid, zc_grid, xt_up10, zt_up10) # counterfactual prediction at T+10
 
-            q10_target = self.q10_generator(xt[:, :, 1:13])  # (B, Nt, 1)
+            q10_target = self.q10_generator(self.select_q10_features(xt))  # (B, Nt, 1)
             q10_target_diagonal = 1.2 + (2.5 - 1.2) * torch.sigmoid(q10_target)
 
             # compute the changing rate
@@ -1028,18 +1068,14 @@ class PseudoTokenTNP(nn.Module):
         # print("xt shape:", xt.shape)
         # exit()
         x = torch.cat((xc_off, xt), dim=1)
-        x_encoded = self.x_encoder(x)
-        if self.use_spatiotemporal_embedding:
-            x_encoded = self.x_encoder_dropout(x_encoded)
+        x_encoded = self.encode_x(x)
         xc_encoded, xt_encoded = x_encoded.split((xc_off.shape[1], xt.shape[1]), dim=1)
 
         y = torch.cat((yc_off, yt), dim=1)
         y_encoded = self.y_encoder(y)
         yc_encoded, yt_encoded = y_encoded.split((yc_off.shape[1], yt.shape[1]), dim=1)
 
-        xc_grid_encoded = self.x_encoder(xc_grid)
-        if self.use_spatiotemporal_embedding:
-            xc_grid_encoded = self.x_encoder_dropout(xc_grid_encoded)
+        xc_grid_encoded = self.encode_x(xc_grid)
         yc_grid_encoded = self.y_grid_encoder(yc_grid)
 
         # 1.2 concat them together and encode using xy_encoder to mix x and y 

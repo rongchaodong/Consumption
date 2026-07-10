@@ -9,13 +9,13 @@ from utils import eval_temporal, time_feature_to_year_month, draw_training_curve
 import numpy as np
 
 parser = argparse.ArgumentParser(description="training model")
-parser.add_argument("--task", type=str, help="temporal, spatial_random, or spatial_region")
+parser.add_argument("--task", type=str, help="temporal, spatial_random, spatial_region, or all")
 parser.add_argument("--model", type=str, default="TNP", help="Model selection, TNP, LSTM, Transformer, iTransformer, TimeMixer, DUET, STSSDL, FlowMixer, TimeXer")
 parser.add_argument("--with_env", action="store_true", help="Whether to include environmental variables as input")
 parser.add_argument("--use_temporal", action="store_true", help="Enable temporal state updates in TNP")
 parser.add_argument("--test", action="store_true", help="Run a quick test with reduced epochs and data for debugging")
 parser.add_argument("--driver", action="store_true", help="Whether to include driver consistency loss in TNP")
-parser.add_argument("--topk", type=int, default=100, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
+parser.add_argument("--topk", type=int, default=50, help="Top-K attention for TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--neighbor_k", type=int, default=1, help="Number of top-K neighbors to use in the decoder (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10", "--q10_grid", dest="q10", action="store_true", help="Whether to include a grid-level Q10 consistency loss in TNP (only applies to PseudoTokenTNP)")
 parser.add_argument("--q10_target", action="store_true", help="Whether to include a Q10 constraint on the target predictions in TNP (only applies to PseudoTokenTNP)")
@@ -24,9 +24,19 @@ parser.add_argument("--temporal_update", choices=("ode", "gru"), default="ode", 
 parser.add_argument("--batch_size", type=int, default=8, help="Override TNP batch size")
 parser.add_argument("--run_id", type=str, default=None, help="Optional run id used to isolate logs and checkpoints")
 parser.add_argument("--tem_y_input", action="store_true", help="Append same-grid TEM Y as an extra input feature for baseline models")
+parser.add_argument("--driver_only", action="store_true", help="Use only the 17 environmental drivers as TNP inputs.")
+parser.add_argument(
+    "--use_embedding",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Use the time/lat/lon spatio-temporal embedding when those coordinates are present.",
+)
 args = parser.parse_args()
 if args.q10 and args.q10_target:
     parser.error("--q10/--q10_grid and --q10_target are mutually exclusive")
+if args.driver_only:
+    args.with_env = True
+    args.use_embedding = False
 
 
 def parse_grid_size(grid_size: str):
@@ -51,6 +61,22 @@ def format_grid_size(grid_shape) -> str:
     if grid_shape is None:
         return "full"
     return f"{grid_shape[0]}x{grid_shape[1]}"
+
+
+def get_tnp_input_config(with_env: str):
+    if args.driver_only:
+        return slice(3, 20), 17, False
+    if with_env == "with_vars":
+        return slice(0, 20), 20, args.use_embedding
+    return slice(0, 3), 3, args.use_embedding
+
+
+def infer_temperature_feature_idx(input_dim: int):
+    if input_dim == 17:
+        return 14
+    if input_dim > 17:
+        return 17
+    return None
 
 
 def reset_cuda_peak_memory(device: torch.device):
@@ -79,10 +105,8 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     batch_size = args.batch_size or default_batch_size
 
     # Model
-    if with_env == 'with_vars':
-        d_x = 20           # (time, lat, lon) + 17 env vars
-    else:
-        d_x = 3            # (time, lat, lon) shared
+    tem_input_vars, d_x, use_spatiotemporal_embedding = get_tnp_input_config(with_env)
+    temperature_feature_idx = infer_temperature_feature_idx(d_x)
     d_y = 1
     d_model = 128
     grid_shape = parse_grid_size(args.grid_size)
@@ -99,9 +123,13 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     print(f"Batch size: {batch_size}")
     print(f"Grid size: {format_grid_size(grid_shape)}")
     print(f"Temporal update: {temporal_update}")
+    print(f"Input features: {d_x} ({'drivers only' if args.driver_only else 'selected TEM inputs'})")
+    print(f"Spatio-temporal embedding: {use_spatiotemporal_embedding}")
     logger.info(f"Batch size: {batch_size}")
     logger.info(f"Grid size: {format_grid_size(grid_shape)}")
     logger.info(f"Temporal update: {temporal_update}")
+    logger.info(f"Input features: {d_x} ({'drivers only' if args.driver_only else 'selected TEM inputs'})")
+    logger.info(f"Spatio-temporal embedding: {use_spatiotemporal_embedding}")
 
     # =============================================
     # Temporal Extrapolation
@@ -110,14 +138,14 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         training_generator = MethaneTNPDataGenerator(
             samples_per_epoch=samples_per_epoch, batch_size=batch_size,
             year_range=(1979, 2026),   # training: 1979-2026 data for TEM
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
             temporal_task='temporal_train',
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
             samples_per_epoch=256, batch_size=batch_size,
             year_range=(1979, 2026), 
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
             temporal_task='temporal_test',
             normalization_stats=normalization_stats,  # use training stats for test set
         )
@@ -130,7 +158,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='random_train',
             spatial_seed=42,
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
             spatial_fold=fold, 
         )
         normalization_stats = training_generator.get_normalization_stats()
@@ -139,7 +167,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='random_test',
             spatial_seed=42,
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
             spatial_fold=fold, 
             normalization_stats=normalization_stats,  # use training stats for test set
         )
@@ -152,7 +180,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='region_train',
             test_region='europe',
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
         )
         normalization_stats = training_generator.get_normalization_stats()
         test_generator = MethaneTNPDataGenerator(
@@ -160,9 +188,26 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
             temporal_task='spatial',
             spatial_split='region_test',
             test_region='europe',
-            tem_input_vars=slice(0, d_x),
+            tem_input_vars=tem_input_vars,
             normalization_stats=normalization_stats,  # use training stats for test set
         )
+    elif scenario == 'all':
+        # =============================================
+        # All-data reference run
+        # =============================================
+        # Train and evaluate on the merged chamber train+test data. This is not a
+        # held-out benchmark; it is a reference check that the model can learn the
+        # available observations before PDP/spatial extrapolation analysis.
+        training_generator = MethaneTNPDataGenerator(
+            samples_per_epoch=samples_per_epoch, batch_size=batch_size,
+            year_range=(1979, 2026),
+            tem_input_vars=tem_input_vars,
+            temporal_task='all',
+        )
+        normalization_stats = training_generator.get_normalization_stats()
+        test_generator = training_generator
+    else:
+        raise ValueError("scenario must be 'temporal', 'spatial_random', 'spatial_region', or 'all'")
 
     train_gen = training_generator
     test_gen = test_generator
@@ -180,6 +225,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
         target_q10_contraint=args.q10_target,
         enable_ode=temporal_update == "ode",
         grid_shape=grid_shape,
+        use_spatiotemporal_embedding=use_spatiotemporal_embedding,
     ).to(device)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -193,7 +239,7 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     scaler = torch.amp.GradScaler('cuda')
 
     if use_temporal:
-        train_with_temporal(model, train_gen, test_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+        train_with_temporal(model, train_gen, test_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger, temperature_feature_idx)
     else:
         spatial_train_only(train_gen, test_gen, device, model, num_epochs, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
 
@@ -212,7 +258,10 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
 
 def _temperature_up10(x: torch.Tensor, scale: float, feature_idx: int = 17) -> torch.Tensor:
     if x.shape[-1] <= feature_idx:
-        raise ValueError("Q10 requires the TAIR feature at index 17. Run with --with_env.")
+        raise ValueError(
+            f"Q10 requires the temperature feature at index {feature_idx}, "
+            f"but input dimension is {x.shape[-1]}."
+        )
     x_up10 = x.clone()
     x_up10[..., feature_idx] += 10 / scale
     return x_up10
@@ -233,18 +282,22 @@ def sample_year_batch(
     max_pc=0.50,
     include_q10_grid=False,
     include_q10_target=False,
+    temperature_feature_idx=None,
 ):
     n_chamber = gen.n_chamber
+    if (include_q10_grid or include_q10_target) and temperature_feature_idx is None:
+        raise ValueError("Q10 requires temperature inputs. Use --with_env or --driver_only.")
 
     valid_sids_for_year = []
     max_chamber_year = 2024
+    chamber_x_for_time = getattr(gen, "chamber_x_raw", gen.chamber_x)
     
     while len(valid_sids_for_year) < 2:
         yi = np.random.randint(gen.year_start, max_chamber_year + 1)
         valid_sids_for_year = []
         
         for sid in range(n_chamber):
-            time_vals = gen.chamber_x[sid, :, 0]
+            time_vals = chamber_x_for_time[sid, :, 0]
             first_valid = np.where(~np.isnan(time_vals))[0]
             if len(first_valid) > 0:
                 y, _ = time_feature_to_year_month(time_vals[first_valid[0]])
@@ -270,7 +323,11 @@ def sample_year_batch(
         xc_grid = xg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
         yc_grid = yg.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
         xc_grid_up10 = (
-            _temperature_up10(xc_grid, gen.tem_x_std[17])
+            _temperature_up10(
+                xc_grid,
+                gen.tem_x_std[temperature_feature_idx],
+                feature_idx=temperature_feature_idx,
+            )
             if include_q10_grid else None
         )
 
@@ -331,11 +388,19 @@ def sample_year_batch(
         yt = torch.stack(batch_yt).to(device)
         vt = torch.stack(batch_vt).to(device)
         xc_off_up10 = (
-            _temperature_up10(xc_off, gen.chamber_x_std[17])
+            _temperature_up10(
+                xc_off,
+                gen.chamber_x_std[temperature_feature_idx],
+                feature_idx=temperature_feature_idx,
+            )
             if include_q10_grid else None
         )
         xt_up10 = (
-            _temperature_up10(xt, gen.chamber_x_std[17])
+            _temperature_up10(
+                xt,
+                gen.chamber_x_std[temperature_feature_idx],
+                feature_idx=temperature_feature_idx,
+            )
             if include_q10_target else None
         )
         months_data.append({
@@ -480,7 +545,8 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
 
 def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
                          samples_per_epoch: int, batch_size: int,
-                         optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
+                         optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger,
+                         temperature_feature_idx: int = None):
     print("Starting training...")
     logger.info("Starting training...")
     n_batches_per_epoch = samples_per_epoch // batch_size
@@ -505,6 +571,7 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
                 storage_device,
                 include_q10_grid=args.q10,
                 include_q10_target=args.q10_target,
+                temperature_feature_idx=temperature_feature_idx,
             )
             total_valid = sum(bool(md['vt'].any().item()) for md in months_data)
             if total_valid == 0:
@@ -651,9 +718,9 @@ if __name__ == "__main__":
     baseline_model_key = model.replace("-", "").replace("_", "").lower()
     if model == 'TNP':
         logger.info(f"Training PseudoTokenTNP on {scenario} scenario")
-        if scenario == 'temporal':
+        if scenario in ('temporal', 'all'):
             train(logger=logger, scenario=scenario, with_env=env_flag, use_temporal=args.use_temporal)
-        else:
+        elif scenario in ('spatial_random', 'spatial_region'):
             rmses = []
             r2s = []
             for fold in range(5):
@@ -665,6 +732,8 @@ if __name__ == "__main__":
             avg_r2 = np.mean(r2s)
             print(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
             logger.info(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
+        else:
+            raise ValueError("scenario must be 'temporal', 'spatial_random', 'spatial_region', or 'all'")
     elif baseline_model_key in ('lstm', 'transformer', 'itransformer', 'timemixer', 'duet', 'stssdl', 'flowmixer', 'timexer'):
         from train_baseline import train_baseline
         logger.info(f"Training {model} on {scenario} scenario")
@@ -673,7 +742,7 @@ if __name__ == "__main__":
                 logger=logger, scenario=scenario, model_name=model,
                 include_tem_y_input=args.tem_y_input,
             )
-        else:
+        elif scenario in ('spatial_random', 'spatial_region'):
             rmses = []
             r2s = []
             for fold in range(5):
@@ -688,3 +757,5 @@ if __name__ == "__main__":
             avg_r2 = np.mean(r2s)
             print(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
             logger.info(f"Average across folds | RMSE: {avg_rmse:.4f} | R2: {avg_r2:.4f}")
+        else:
+            raise ValueError("Baseline all-data training is not wired here; use --model TNP --task all.")

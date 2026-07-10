@@ -138,6 +138,25 @@ def time_feature_to_year_month(time_val):
     return year, month
 
 
+def infer_temperature_feature_idx(input_dim: int):
+    if input_dim == 17:
+        return 14
+    if input_dim > 17:
+        return 17
+    return None
+
+
+def temperature_up10(x: torch.Tensor, scale: float, feature_idx: int) -> torch.Tensor:
+    if feature_idx is None or x.shape[-1] <= feature_idx:
+        raise ValueError(
+            f"Q10 requires a temperature feature at index {feature_idx}, "
+            f"but input dimension is {x.shape[-1]}."
+        )
+    x_up10 = x.clone()
+    x_up10[..., feature_idx] += 10 / scale
+    return x_up10
+
+
 def compute_overall_metrics(all_pred, all_true):
     """Compute overall R2, RMSE, NRMSE"""
     mask = ~np.isnan(all_true) & ~np.isnan(all_pred)
@@ -205,6 +224,13 @@ def predict_all_stations(model, gen, train_gen, device,
     tem_cache = {}
     context_cache = {}
     target_cache = {}
+    gen_chamber_x_raw = getattr(gen, "chamber_x_raw", gen.chamber_x)
+    train_chamber_x_raw = getattr(train_gen, "chamber_x_raw", train_gen.chamber_x)
+    temperature_feature_idx = infer_temperature_feature_idx(gen.chamber_x.shape[-1])
+    needs_q10_grid = bool(getattr(model, "q10_constraint", False))
+    needs_q10_target = bool(getattr(model, "target_q10_contraint", False))
+    if (needs_q10_grid or needs_q10_target) and temperature_feature_idx is None:
+        raise ValueError("Q10 evaluation requires temperature inputs. Use --with_env or --driver_only.")
 
     def get_tem_cache(year_idx, month):
         key = (year_idx, month)
@@ -258,7 +284,7 @@ def predict_all_stations(model, gen, train_gen, device,
             if use_temporal:
                 target_time_val = (year - 1950) * 12 + month + 1
                 year_mask = torch.as_tensor(
-                    train_gen.chamber_x[:, month, 0] == target_time_val,
+                    train_chamber_x_raw[:, month, 0] == target_time_val,
                     dtype=torch.bool,
                 )
                 context_mask = year_mask & valid_mask
@@ -280,7 +306,7 @@ def predict_all_stations(model, gen, train_gen, device,
         # --- Infer year from time variable ---
         h = None
         z_current = None
-        time_vals = gen.chamber_x[sid, :, 0]
+        time_vals = gen_chamber_x_raw[sid, :, 0]
         first_valid = np.where(~np.isnan(time_vals))[0]
         if len(first_valid) == 0:
             skipped += 1
@@ -298,8 +324,8 @@ def predict_all_stations(model, gen, train_gen, device,
 
         eval_year_idx = year - gen.year_start
 
-        lat = gen.chamber_x[sid, 0, 1]
-        lon = gen.chamber_x[sid, 0, 2]
+        lat = gen_chamber_x_raw[sid, 0, 1]
+        lon = gen_chamber_x_raw[sid, 0, 2]
 
         preds_12 = []
         trues_12 = []
@@ -311,21 +337,27 @@ def predict_all_stations(model, gen, train_gen, device,
             xc_grid_cpu, yc_grid_cpu = get_tem_cache(eval_year_idx, month)
             xc_grid = xc_grid_cpu.unsqueeze(0).to(device)
             yc_grid = yc_grid_cpu.unsqueeze(0).to(device)
-            xc_grid_up10 = xc_grid.clone()
-            xc_grid_up10[..., 17] += 10 / gen.tem_x_std[17]
+            xc_grid_up10 = (
+                temperature_up10(xc_grid, gen.tem_x_std[temperature_feature_idx], temperature_feature_idx)
+                if needs_q10_grid else None
+            )
 
             # --- Context Chamber data for this month ---
             xc_off_cpu, yc_off_cpu = get_context_cache(year, month)
             xc_off = xc_off_cpu.to(device)
             yc_off = yc_off_cpu.to(device)
-            xc_off_up10 = xc_off.clone()
-            xc_off_up10[..., 17] += 10 / gen.chamber_x_std[17]
+            xc_off_up10 = (
+                temperature_up10(xc_off, gen.chamber_x_std[temperature_feature_idx], temperature_feature_idx)
+                if needs_q10_grid else None
+            )
 
             tx_all, ty_all, target_valid_mask = get_target_cache(month)
 
             xt = tx_all[sid:sid + 1].unsqueeze(0).to(device)
-            xt_up10 = xt.clone()
-            xt_up10[..., 17] += 10 / gen.chamber_x_std[17]
+            xt_up10 = (
+                temperature_up10(xt, gen.chamber_x_std[temperature_feature_idx], temperature_feature_idx)
+                if needs_q10_target else None
+            )
             yt_true_norm = ty_all[sid].item()
             is_valid = bool(target_valid_mask[sid].item())
 
