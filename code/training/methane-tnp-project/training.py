@@ -63,6 +63,13 @@ def format_grid_size(grid_shape) -> str:
     return f"{grid_shape[0]}x{grid_shape[1]}"
 
 
+def checkpoint_filename(scenario: str, with_env: str, use_temporal: bool, fold: int = 0) -> str:
+    """Return a checkpoint filename that keeps spatial CV folds separate."""
+    temporal_label = "temporal" if use_temporal else "spatial_only"
+    fold_suffix = f"_fold{fold + 1}" if scenario == "spatial_random" else ""
+    return f"TNP_model_{scenario}_{with_env}_{temporal_label}{fold_suffix}.pt"
+
+
 def get_tnp_input_config(with_env: str):
     if args.driver_only:
         return slice(3, 20), 17, False
@@ -239,16 +246,13 @@ def train(logger: logging.Logger, scenario: str = 'temporal', with_env: str = 'n
     scaler = torch.amp.GradScaler('cuda')
 
     if use_temporal:
-        train_with_temporal(model, train_gen, test_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger, temperature_feature_idx)
+        train_with_temporal(model, train_gen, test_gen, device, num_epochs, samples_per_epoch, batch_size, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger, temperature_feature_idx, fold=fold)
     else:
-        spatial_train_only(train_gen, test_gen, device, model, num_epochs, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger)
+        spatial_train_only(train_gen, test_gen, device, model, num_epochs, optimizer, scheduler, scaler, grad_clip, log_interval, save_dir, scenario, with_env, logger, fold=fold)
 
     print("Evaluating on test set...")
     logger.info("Evaluating on test set...")
-    if use_temporal:
-        model_path = f"TNP_model_{scenario}_{with_env}_temporal.pt"
-    else:
-        model_path = f"TNP_model_{scenario}_{with_env}_spatial_only.pt"
+    model_path = checkpoint_filename(scenario, with_env, use_temporal, fold)
     model.load_state_dict(torch.load(os.path.join(save_dir, model_path), map_location=device, weights_only=True))
 
     rmse, r2 = eval_temporal(model, test_gen, train_gen, device, logger, use_temporal=use_temporal)
@@ -419,7 +423,8 @@ def sample_year_batch(
     return months_data
 
 def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPDataGenerator, device: torch.device, model: PseudoTokenTNP, 
-                       num_epochs: int, optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger):
+                       num_epochs: int, optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger,
+                       fold: int = 0):
     print("Starting training...")
     logger.info("Starting training...")
 
@@ -536,8 +541,14 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
         draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=False)
         exit()
 
-    # save the last epoch model
-    torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_spatial_only.pt"))
+    # Save the last epoch model. Spatial-random folds must not overwrite one another.
+    model_path = os.path.join(
+        save_dir,
+        checkpoint_filename(scenario, with_env, use_temporal=False, fold=fold),
+    )
+    torch.save(model.state_dict(), model_path)
+    print(f"Saved checkpoint: {model_path}")
+    logger.info(f"Saved checkpoint: {model_path}")
 
     print(f"\nTraining complete. Last NLL: {avg_loss:.4f}")
     logger.info(f"Training complete. Last NLL: {avg_loss:.4f}")
@@ -546,7 +557,7 @@ def spatial_train_only(train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPD
 def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerator, test_gen: MethaneTNPDataGenerator, device: torch.device, num_epochs: int,
                          samples_per_epoch: int, batch_size: int,
                          optimizer: torch.optim.Optimizer, scheduler: torch.optim.lr_scheduler._LRScheduler, scaler: torch.amp.GradScaler, grad_clip: float, log_interval: int, save_dir: str, scenario: str, with_env: str, logger: logging.Logger,
-                         temperature_feature_idx: int = None):
+                         temperature_feature_idx: int = None, fold: int = 0):
     print("Starting training...")
     logger.info("Starting training...")
     n_batches_per_epoch = samples_per_epoch // batch_size
@@ -691,8 +702,14 @@ def train_with_temporal(model: PseudoTokenTNP, train_gen: MethaneTNPDataGenerato
         draw_training_curves(losses, r2s, rmses, save_dir, scenario, with_env, logger, use_temporal=True)
         exit()
 
-    # save the last epoch model
-    torch.save(model.state_dict(), os.path.join(save_dir, f"TNP_model_{scenario}_{with_env}_temporal.pt"))
+    # Save the last epoch model. Spatial-random folds must not overwrite one another.
+    model_path = os.path.join(
+        save_dir,
+        checkpoint_filename(scenario, with_env, use_temporal=True, fold=fold),
+    )
+    torch.save(model.state_dict(), model_path)
+    print(f"Saved checkpoint: {model_path}")
+    logger.info(f"Saved checkpoint: {model_path}")
 
 
 if __name__ == "__main__":

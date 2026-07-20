@@ -296,6 +296,7 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
 
     input_size = train_chamber_x.shape[-1]
     setting_suffix = "_tem_y_input" if include_tem_y_input else ""
+    fold_suffix = f"_fold{fold + 1}" if scenario == "spatial_random" else ""
     logger.info(f"Input size: {input_size} | include_tem_y_input={include_tem_y_input}")
 
     # =============================================
@@ -322,7 +323,10 @@ def train_baseline(logger, scenario='temporal', model_name='LSTM',
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Model: {model_name}, Parameters: {num_params / 1e6:.2f}M")
 
-    chamber_ckpt_path = os.path.join(save_dir, f"best_baseline_{model_name}_{scenario}{setting_suffix}.pt")
+    chamber_ckpt_path = os.path.join(
+        save_dir,
+        f"best_baseline_{model_name}_{scenario}{setting_suffix}{fold_suffix}.pt",
+    )
 
     if include_tem_y_input:
         logger.info("Skipping TEM pretraining because TEM Y is included as an input feature.")

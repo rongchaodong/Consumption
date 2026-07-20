@@ -48,6 +48,9 @@ def register_times_new_roman():
 TIMES_NEW_ROMAN = register_times_new_roman()
 plt.rcParams.update({
     "font.family": "serif",
+    "font.weight": "bold",
+    "axes.labelweight": "bold",
+    "axes.titleweight": "bold",
     "font.serif": [TIMES_NEW_ROMAN],
     "mathtext.fontset": "stix",
     "axes.unicode_minus": False,
@@ -56,7 +59,7 @@ plt.rcParams.update({
 })
 
 
-DEFAULT_CHECKPOINT = PROJECT_ROOT / "checkpoints" / "TNP_all_base_grid32x64_topk50_q10_target_rep1_6675553_1_.desched1" / "TNP_model_all_with_vars_temporal.pt"
+DEFAULT_CHECKPOINT = PROJECT_ROOT / "checkpoints" / "TNP_all_base_grid32x64_topk50_q10_target_rep1_6685253_1_.desched1" / "TNP_model_all_with_vars_temporal.pt"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "figures" / "extrapolation"
 DEFAULT_CHAMBER_DIR = REPO_ROOT / "data_processed" / "chamber" / "all"
 DEFAULT_TEM_DIR = REPO_ROOT / "data_processed" / "TEM" / "full"
@@ -83,6 +86,8 @@ DRIVER_NAMES = [
     "soil_moisture",
 ]
 
+STATIC_DRIVER_NAMES = frozenset(DRIVER_NAMES[:10])
+DYNAMIC_DRIVER_NAMES = tuple(name for name in DRIVER_NAMES if name not in STATIC_DRIVER_NAMES)
 VEGETATION_TYPE_DRIVER = "vegetation_type_11"
 NUM_VEGETATION_TYPES = 12
 
@@ -259,11 +264,24 @@ def cell_area_m2(lat):
 def annual_budget_from_flux(mean_flux, lat):
     annual_grid_tg = mean_flux * cell_area_m2(lat) * 365.0 * 1e-15
     return {
-        "net_Tg_CH4_yr": float(np.nansum(annual_grid_tg)),
-        "gross_sink_Tg_CH4_yr": float(np.nansum(annual_grid_tg[annual_grid_tg < 0])),
-        "gross_source_Tg_CH4_yr": float(np.nansum(annual_grid_tg[annual_grid_tg > 0])),
+        "uptake_Tg_CH4_yr": float(np.nansum(annual_grid_tg[annual_grid_tg < 0])),
+        "emission_Tg_CH4_yr": float(np.nansum(annual_grid_tg[annual_grid_tg > 0])),
         "annual_grid_Tg_CH4_yr": annual_grid_tg,
     }
+
+
+def tem_annual_budget(gen, year):
+    year_idx = year - gen.year_start
+    if year_idx < 0 or year_idx >= gen.n_years:
+        raise ValueError(f"TEM year {year} is outside {gen.year_start}-{gen.year_end - 1}.")
+
+    lat_grid = np.broadcast_to(np.asarray(gen.unique_lats)[:, None], gen.grid_mask.shape)
+    tem_monthly_flux = np.asarray(gen.tem_y[year_idx])[gen.grid_mask]
+    tem_lat = lat_grid[gen.grid_mask]
+    tem_mean_flux = np.nanmean(tem_monthly_flux, axis=1)
+    budget = annual_budget_from_flux(tem_mean_flux, tem_lat)
+    budget["mean_flux_mg_m2_day"] = float(np.nanmean(tem_mean_flux))
+    return budget
 
 
 def vegetation_type_budget(spatial_x, annual_grid_tg):
@@ -297,15 +315,56 @@ def vegetation_type_budget(spatial_x, annual_grid_tg):
         rows.append({
             "vegetation_type": int(vegetation_type),
             "grid_count": int(type_mask.sum()),
-            "net_Tg_CH4_yr": float(np.nansum(type_values)),
-            "gross_sink_Tg_CH4_yr": float(np.nansum(type_values[type_values < 0])),
-            "gross_source_Tg_CH4_yr": float(np.nansum(type_values[type_values > 0])),
+            "uptake_Tg_CH4_yr": float(np.nansum(type_values[type_values < 0])),
+            "emission_Tg_CH4_yr": float(np.nansum(type_values[type_values > 0])),
         })
     return rows
 
 
-def plot_vegetation_type_ch4_bars(spatial_x, annual_grid_tg, year, output_dir, font_size):
+def plot_vegetation_type_budget_rows(rows, year, output_dir, font_size):
     sizes = font_sizes(font_size)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    vegetation_types = [str(row["vegetation_type"]) for row in rows]
+    uptake_totals = np.array([row["uptake_Tg_CH4_yr"] for row in rows], dtype=float)
+    emission_totals = np.array([row["emission_Tg_CH4_yr"] for row in rows], dtype=float)
+    grid_counts = np.array([row["grid_count"] for row in rows], dtype=int)
+    uptake_magnitudes = np.abs(uptake_totals)
+    uptake_dominant = uptake_magnitudes >= emission_totals
+    plot_totals = np.where(uptake_dominant, uptake_magnitudes, emission_totals)
+    colors = np.where(uptake_dominant, "#4C78A8", "#F58518")
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.bar(vegetation_types, plot_totals, color=colors)
+    ax.set_xlabel("Vegetation type", fontsize=sizes["label"])
+    ax.set_ylabel("Absolute CH4 budget (Tg CH4 yr-1)", fontsize=sizes["label"])
+    ax.set_title(f"Global CH4 Budget by Vegetation Type - {year}", fontsize=sizes["title"], pad=10)
+    ax.tick_params(axis="both", labelsize=sizes["tick"])
+    ax.grid(axis="y", linestyle=":", linewidth=0.7, alpha=0.7)
+
+    for idx, count in enumerate(grid_counts):
+        if count == 0:
+            ax.text(idx, 0, "0 grids", ha="center", va="bottom", fontsize=sizes["annotation"], rotation=90)
+
+    legend_handles = []
+    legend_labels = []
+    nonzero = plot_totals > 1e-12
+    if np.any(uptake_dominant & nonzero):
+        legend_handles.append(plt.Rectangle((0, 0), 1, 1, color="#4C78A8"))
+        legend_labels.append("Uptake")
+    if np.any(~uptake_dominant & nonzero):
+        legend_handles.append(plt.Rectangle((0, 0), 1, 1, color="#F58518"))
+        legend_labels.append("Emission")
+    if legend_handles:
+        ax.legend(legend_handles, legend_labels, frameon=False, fontsize=sizes["legend"])
+    fig.tight_layout()
+
+    pdf_path = output_dir / f"vegetation_type_ch4_budget_tnp_{year}.pdf"
+    fig.savefig(pdf_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+    return pdf_path
+
+
+def plot_vegetation_type_ch4_bars(spatial_x, annual_grid_tg, year, output_dir, font_size):
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = vegetation_type_budget(spatial_x, annual_grid_tg)
     if not rows:
@@ -317,41 +376,14 @@ def plot_vegetation_type_ch4_bars(spatial_x, annual_grid_tg, year, output_dir, f
         fieldnames = [
             "vegetation_type",
             "grid_count",
-            "net_Tg_CH4_yr",
-            "gross_sink_Tg_CH4_yr",
-            "gross_source_Tg_CH4_yr",
+            "uptake_Tg_CH4_yr",
+            "emission_Tg_CH4_yr",
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+        writer.writerows(rows)
 
-    vegetation_types = [str(row["vegetation_type"]) for row in rows]
-    net_totals = np.array([row["net_Tg_CH4_yr"] for row in rows], dtype=float)
-    grid_counts = np.array([row["grid_count"] for row in rows], dtype=int)
-    plot_totals = np.abs(net_totals)
-    colors = np.where(net_totals < 0, "#4C78A8", "#F58518")
-
-    fig, ax = plt.subplots(figsize=(10.8, 5.9))
-    ax.bar(vegetation_types, plot_totals, color=colors)
-    ax.set_xlabel("Vegetation type", fontsize=sizes["label"])
-    ax.set_ylabel("Absolute net CH4 budget (Tg CH4 yr-1)", fontsize=sizes["label"])
-    ax.set_title(f"Global CH4 Budget by Vegetation Type - {year}", fontsize=sizes["title"], pad=10)
-    ax.tick_params(axis="both", labelsize=sizes["tick"])
-    ax.grid(axis="y", linestyle=":", linewidth=0.7, alpha=0.7)
-
-    for idx, count in enumerate(grid_counts):
-        if count == 0:
-            ax.text(idx, 0, "0 grids", ha="center", va="bottom", fontsize=sizes["annotation"], rotation=90)
-
-    sink_patch = plt.Rectangle((0, 0), 1, 1, color="#4C78A8")
-    source_patch = plt.Rectangle((0, 0), 1, 1, color="#F58518")
-    ax.legend([sink_patch, source_patch], ["Net sink", "Net source"], frameon=False, fontsize=sizes["legend"])
-    fig.tight_layout()
-
-    pdf_path = output_dir / f"vegetation_type_ch4_budget_tnp_{year}.pdf"
-    fig.savefig(pdf_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+    pdf_path = plot_vegetation_type_budget_rows(rows, year, output_dir, font_size)
     return pdf_path, csv_path
 
 
@@ -407,7 +439,7 @@ def plot_flux_map(mean_flux, lat, lon, year, budget, output_path, smooth_sigma=0
     if np.isclose(vmin, vmax):
         vmin, vmax = None, None
 
-    fig = plt.figure(figsize=(13.5, 6.8))
+    fig = plt.figure(figsize=(12, 6))
     ax = plt.axes(projection=ccrs.Robinson())
     ax.coastlines(resolution="110m", linewidth=0.5)
     ax.add_feature(cfeature.BORDERS, linewidth=0.3, linestyle=":")
@@ -421,6 +453,11 @@ def plot_flux_map(mean_flux, lat, lon, year, budget, output_path, smooth_sigma=0
         vmin=vmin,
         vmax=vmax,
         shading="nearest",
+        edgecolors="none",
+        linewidth=0.0,
+        antialiased=False,
+        rasterized=True,
+        snap=True,
     )
 
     cbar = plt.colorbar(mesh, ax=ax, orientation="horizontal", pad=0.05, shrink=0.68, aspect=40)
@@ -428,11 +465,12 @@ def plot_flux_map(mean_flux, lat, lon, year, budget, output_path, smooth_sigma=0
     cbar.ax.tick_params(labelsize=sizes["tick"])
     ax.set_title(
         f"Global CH4 Flux Estimation - {year}\n"
-        f"Net budget: {budget['net_Tg_CH4_yr']:.2f} Tg CH4 yr-1",
+        f"Uptake: {budget['uptake_Tg_CH4_yr']:.2f}; "
+        f"Emission: {budget['emission_Tg_CH4_yr']:.2f} Tg CH4 yr-1",
         fontsize=sizes["title"],
         pad=10,
     )
-    fig.savefig(output_path, dpi=300, bbox_inches="tight")
+    fig.savefig(output_path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     return output_path
 
@@ -457,12 +495,14 @@ def write_budget_csv(rows, output_dir, start_year, end_year):
     with path.open("w", newline="") as csvfile:
         fieldnames = [
             "year",
-            "net_Tg_CH4_yr",
-            "gross_sink_Tg_CH4_yr",
-            "gross_source_Tg_CH4_yr",
-            "mean_flux_mg_m2_day",
-            "min_flux_mg_m2_day",
-            "max_flux_mg_m2_day",
+            "tnp_uptake_Tg_CH4_yr",
+            "tnp_emission_Tg_CH4_yr",
+            "tem_uptake_Tg_CH4_yr",
+            "tem_emission_Tg_CH4_yr",
+            "tnp_mean_flux_mg_m2_day",
+            "tnp_min_flux_mg_m2_day",
+            "tnp_max_flux_mg_m2_day",
+            "tem_mean_flux_mg_m2_day",
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
@@ -474,27 +514,97 @@ def write_budget_csv(rows, output_dir, start_year, end_year):
 def plot_budget_trend(rows, output_dir, start_year, end_year, font_size):
     sizes = font_sizes(font_size)
     years = np.array([row["year"] for row in rows])
-    net = np.array([row["net_Tg_CH4_yr"] for row in rows])
-    sink = np.array([row["gross_sink_Tg_CH4_yr"] for row in rows])
-    source = np.array([row["gross_source_Tg_CH4_yr"] for row in rows])
+    tnp_uptake = np.array([row["tnp_uptake_Tg_CH4_yr"] for row in rows])
+    tem_uptake = np.array([row["tem_uptake_Tg_CH4_yr"] for row in rows])
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.6))
-    ax.plot(years, net, marker="o", linewidth=2.2, color="#1f77b4", label="Net")
-    ax.plot(years, sink, linewidth=1.6, color="#4c78a8", alpha=0.75, label="Gross sink")
-    ax.plot(years, source, linewidth=1.6, color="#f58518", alpha=0.75, label="Gross source")
-    ax.axhline(0, color="black", linewidth=0.8, alpha=0.6)
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(years, tnp_uptake, marker="o", markersize=3.5, linewidth=2.1, color="#4C78A8", label="BRIDGE-CH4 estimation")
+    ax.plot(years, tem_uptake, marker="s", markersize=3.2, linewidth=1.8, linestyle="--", color="#4C78A8", alpha=0.8, label="TEM estimation")
     ax.set_xlabel("Year", fontsize=sizes["label"])
     ax.set_ylabel("CH4 budget (Tg CH4 yr-1)", fontsize=sizes["label"])
-    ax.set_title(f"Spatial Extrapolation CH4 Budget Trend ({start_year}-{end_year})", fontsize=sizes["title"])
+    ax.set_title(f"Annual CH4 Uptake ({start_year}-{end_year})", fontsize=sizes["title"])
     ax.tick_params(axis="both", labelsize=sizes["tick"])
     ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.7)
     ax.legend(fontsize=sizes["legend"])
     fig.tight_layout()
 
     path = output_dir / f"yearly_budget_trend_{start_year}_{end_year}.pdf"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
+    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     return path
+
+
+def annual_driver_trend_rows(spatial_x, lat, year):
+    areas = cell_area_m2(np.asarray(lat, dtype=float))
+    rows = []
+    for driver_idx, driver_name in enumerate(DRIVER_NAMES):
+        if driver_name in STATIC_DRIVER_NAMES:
+            continue
+
+        monthly_values = np.asarray(spatial_x[:, :, 3 + driver_idx], dtype=float)
+        annual_grid_mean = np.nanmean(monthly_values, axis=1)
+        valid = np.isfinite(annual_grid_mean) & np.isfinite(areas)
+        if not np.any(valid):
+            continue
+        integrated_total = float(np.sum(annual_grid_mean[valid] * areas[valid]))
+        valid_area = float(np.sum(areas[valid]))
+        rows.append({
+            "year": int(year),
+            "feature_index": driver_idx,
+            "feature": driver_name,
+            "area_integrated_total_native_m2": integrated_total,
+            "area_weighted_mean_native": integrated_total / valid_area,
+            "valid_area_m2": valid_area,
+            "valid_grid_count": int(np.sum(valid)),
+        })
+    return rows
+
+
+def write_driver_trend_csv(rows, output_dir, start_year, end_year):
+    path = output_dir / f"dynamic_input_area_weighted_trends_{start_year}_{end_year}.csv"
+    fieldnames = [
+        "year",
+        "feature_index",
+        "feature",
+        "area_integrated_total_native_m2",
+        "area_weighted_mean_native",
+        "valid_area_m2",
+        "valid_grid_count",
+    ]
+    with path.open("w", newline="") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def plot_driver_trends(rows, output_dir, start_year, end_year, font_size):
+    sizes = font_sizes(font_size)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for feature in DYNAMIC_DRIVER_NAMES:
+        feature_rows = sorted((row for row in rows if row["feature"] == feature), key=lambda row: row["year"])
+        if not feature_rows:
+            continue
+        years = np.array([row["year"] for row in feature_rows])
+        totals = np.array([row["area_integrated_total_native_m2"] for row in feature_rows])
+
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.plot(years, totals, marker="o", markersize=3.8, linewidth=2.1, color="#4C78A8")
+        ax.set_xlabel("Year", fontsize=sizes["label"])
+        ax.set_ylabel("Area-integrated annual mean\n(native units × m²)", fontsize=sizes["label"])
+        ax.set_title(f"Annual Trend of {feature} ({start_year}-{end_year})", fontsize=sizes["title"])
+        ax.tick_params(axis="both", labelsize=sizes["tick"])
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4), useMathText=True)
+        ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.7)
+        ax.spines[["top", "right"]].set_visible(False)
+        fig.tight_layout()
+
+        path = output_dir / f"annual_trend_{feature}_{start_year}_{end_year}.pdf"
+        fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
+        plt.close(fig)
+        paths.append(path)
+    return paths
 
 
 def run(args):
@@ -502,9 +612,11 @@ def run(args):
     maps_dir = output_dir / "maps"
     arrays_dir = output_dir / "arrays"
     vegetation_dir = output_dir / "vegetation_type"
+    input_trends_dir = output_dir / "input_trends"
     output_dir.mkdir(parents=True, exist_ok=True)
     maps_dir.mkdir(parents=True, exist_ok=True)
     vegetation_dir.mkdir(parents=True, exist_ok=True)
+    input_trends_dir.mkdir(parents=True, exist_ok=True)
     if args.save_arrays:
         arrays_dir.mkdir(parents=True, exist_ok=True)
 
@@ -519,6 +631,7 @@ def run(args):
     map_years = parse_map_years(args.map_years, args.start_year, args.end_year)
     vegetation_years = parse_map_years(args.vegetation_years, args.start_year, args.end_year)
     budget_rows = []
+    driver_trend_rows = []
 
     print(f"Loaded checkpoint: {checkpoint_path}")
     print(f"Output directory: {output_dir}")
@@ -555,15 +668,19 @@ def run(args):
         monthly_preds = np.stack(monthly_preds, axis=0)
         mean_flux = np.nanmean(monthly_preds, axis=0)
         budget = annual_budget_from_flux(mean_flux, lat)
+        tem_budget = tem_annual_budget(gen, year)
+        driver_trend_rows.extend(annual_driver_trend_rows(spatial_x, lat, year))
 
         row = {
             "year": year,
-            "net_Tg_CH4_yr": budget["net_Tg_CH4_yr"],
-            "gross_sink_Tg_CH4_yr": budget["gross_sink_Tg_CH4_yr"],
-            "gross_source_Tg_CH4_yr": budget["gross_source_Tg_CH4_yr"],
-            "mean_flux_mg_m2_day": float(np.nanmean(mean_flux)),
-            "min_flux_mg_m2_day": float(np.nanmin(mean_flux)),
-            "max_flux_mg_m2_day": float(np.nanmax(mean_flux)),
+            "tnp_uptake_Tg_CH4_yr": budget["uptake_Tg_CH4_yr"],
+            "tnp_emission_Tg_CH4_yr": budget["emission_Tg_CH4_yr"],
+            "tem_uptake_Tg_CH4_yr": tem_budget["uptake_Tg_CH4_yr"],
+            "tem_emission_Tg_CH4_yr": tem_budget["emission_Tg_CH4_yr"],
+            "tnp_mean_flux_mg_m2_day": float(np.nanmean(mean_flux)),
+            "tnp_min_flux_mg_m2_day": float(np.nanmin(mean_flux)),
+            "tnp_max_flux_mg_m2_day": float(np.nanmax(mean_flux)),
+            "tem_mean_flux_mg_m2_day": tem_budget["mean_flux_mg_m2_day"],
         }
         budget_rows.append(row)
 
@@ -600,15 +717,29 @@ def run(args):
             )
 
         print(
-            f"{year}: net={row['net_Tg_CH4_yr']:.2f}, "
-            f"sink={row['gross_sink_Tg_CH4_yr']:.2f}, "
-            f"source={row['gross_source_Tg_CH4_yr']:.2f} Tg CH4 yr-1"
+            f"{year}: TNP uptake={row['tnp_uptake_Tg_CH4_yr']:.2f}, "
+            f"TNP emission={row['tnp_emission_Tg_CH4_yr']:.2f}, "
+            f"TEM uptake={row['tem_uptake_Tg_CH4_yr']:.2f}, "
+            f"TEM emission={row['tem_emission_Tg_CH4_yr']:.2f} Tg CH4 yr-1"
         )
 
     csv_path = write_budget_csv(budget_rows, output_dir, args.start_year, args.end_year)
     trend_path = plot_budget_trend(budget_rows, output_dir, args.start_year, args.end_year, args.font_size)
+    driver_csv_path = write_driver_trend_csv(driver_trend_rows, output_dir, args.start_year, args.end_year)
+    driver_figure_paths = plot_driver_trends(
+        driver_trend_rows,
+        input_trends_dir,
+        args.start_year,
+        args.end_year,
+        args.font_size,
+    )
+    obsolete_net_path = output_dir / f"yearly_net_budget_trend_{args.start_year}_{args.end_year}.pdf"
+    obsolete_net_path.unlink(missing_ok=True)
     print(f"Saved yearly budget CSV: {csv_path}")
     print(f"Saved budget trend figure: {trend_path}")
+    print(f"Saved dynamic input trend CSV: {driver_csv_path}")
+    print(f"Saved {len(driver_figure_paths)} dynamic input trend figures to: {input_trends_dir}")
+    print(f"Skipped static inputs: {', '.join(sorted(STATIC_DRIVER_NAMES))}")
 
 
 def build_parser():
@@ -625,7 +756,7 @@ def build_parser():
     parser.add_argument(
         "--plot_smooth_sigma",
         type=float,
-        default=1.0,
+        default=0.0,
         help="Gaussian smoothing sigma in 0.5-degree grid cells for map PDFs only. Use 0 to disable.",
     )
     parser.add_argument("--save_arrays", action="store_true")

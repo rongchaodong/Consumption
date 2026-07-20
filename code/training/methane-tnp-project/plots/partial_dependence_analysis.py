@@ -36,6 +36,9 @@ TIMES_NEW_ROMAN = register_times_new_roman()
 plt.rcParams.update({
     "font.family": "serif",
     "font.serif": [TIMES_NEW_ROMAN],
+    "font.weight": "bold",
+    "axes.labelweight": "bold",
+    "axes.titleweight": "bold",
     "mathtext.fontset": "stix",
     "axes.unicode_minus": False,
     "pdf.fonttype": 42,
@@ -382,7 +385,7 @@ def predict_feature_curve(
 
 def plot_single_pdp(feature_name, grid_values, mean_predictions, raw_data, output_dir, font_size):
     sizes = font_sizes(font_size)
-    fig, ax = plt.subplots(figsize=(6.2, 4.6))
+    fig, ax = plt.subplots(figsize=(4, 4))
     ax.plot(grid_values, mean_predictions, color="#1f77b4", linewidth=2.2)
     finite_raw = raw_data[np.isfinite(raw_data)]
     if finite_raw.size:
@@ -399,7 +402,7 @@ def plot_single_pdp(feature_name, grid_values, mean_predictions, raw_data, outpu
     fig.tight_layout()
 
     path = output_dir / f"pdp_{safe_name(feature_name)}.pdf"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
+    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     return path
 
@@ -407,9 +410,9 @@ def plot_single_pdp(feature_name, grid_values, mean_predictions, raw_data, outpu
 def plot_summary(curves, output_dir, font_size):
     sizes = font_sizes(font_size)
     n_features = len(curves)
-    ncols = 3
+    ncols = 5
     nrows = math.ceil(n_features / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 3.4 * nrows))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 4 * nrows))
     axes = np.atleast_1d(axes).reshape(-1)
 
     for ax, (feature_name, grid_values, mean_predictions, _) in zip(axes, curves):
@@ -425,7 +428,7 @@ def plot_summary(curves, output_dir, font_size):
 
     fig.tight_layout()
     path = output_dir / "pdp_summary.pdf"
-    fig.savefig(path, dpi=300, bbox_inches="tight")
+    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     return path
 
