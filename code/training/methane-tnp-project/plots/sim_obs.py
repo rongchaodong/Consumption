@@ -264,6 +264,7 @@ def plot_case(ax, row, panel, heading, sizes):
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(frameon=False, fontsize=sizes["legend"], loc="lower left", handlelength=2.7)
     # panel_label(ax, panel, sizes)
+    ax.set_xlabel(panel, fontsize=sizes["label"])
 
 
 def save_candidate_metrics(candidates, output_dir):
@@ -339,9 +340,9 @@ def run(args):
 
     sizes = font_sizes(args.font_size)
     fig, axes = plt.subplots(2, 1, figsize=(8, 8), sharex=True)
-    plot_case(axes[0], good, "A", "High TEM-chamber agreement", sizes)
-    plot_case(axes[1], poor, "B", "Poor TEM-to-chamber transfer", sizes)
-    axes[1].set_xlabel("Month", fontsize=sizes["label"])
+    plot_case(axes[0], good, "(a)", "High TEM-chamber agreement", sizes)
+    plot_case(axes[1], poor, "(b)", "Poor TEM-to-chamber transfer", sizes)
+    # axes[1].set_xlabel("Month", fontsize=sizes["label"])
     fig.tight_layout(h_pad=2.0)
     figure_path = output_dir / f"{args.output_stem}.pdf"
     fig.savefig(figure_path, dpi=300, bbox_inches="tight", facecolor="white", pad_inches=0.02)
@@ -401,7 +402,7 @@ def build_parser():
         help="Maximum absolute R2 preferred for the densely observed poor-transfer example.",
     )
     parser.add_argument("--reference_year", type=int, default=1979)
-    parser.add_argument("--font_size", type=float, default=11.0)
+    parser.add_argument("--font_size", type=float, default=18.0)
     return parser
 
 

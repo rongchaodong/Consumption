@@ -677,17 +677,17 @@ def plot_timeseries(ax, row, sizes):
         label="Model Prediction",
     )
     z_95 = 1.959963984540054
-    ax.fill_between(
-        dates,
-        prediction - z_95 * prediction_std,
-        prediction + z_95 * prediction_std,
-        color="#D62728",
-        alpha=0.18,
-        linewidth=0,
-        label="95% Prediction Interval",
-        zorder=1,
-    )
-    ax.set_xlabel("Year", fontsize=sizes["label"])
+    # ax.fill_between(
+    #     dates,
+    #     prediction - z_95 * prediction_std,
+    #     prediction + z_95 * prediction_std,
+    #     color="#D62728",
+    #     alpha=0.18,
+    #     linewidth=0,
+    #     label="95% Prediction Interval",
+    #     zorder=1,
+    # )
+    # ax.set_xlabel("Year", fontsize=sizes["label"])
     ax.set_ylabel(r"CH$_4$ flux (mg m$^{-2}$ day$^{-1}$)", fontsize=sizes["label"])
     ax.set_title(
         f"chamber site: ({row['lat']:.2f}, {row['lon']:.2f})",
@@ -700,7 +700,9 @@ def plot_timeseries(ax, row, sizes):
     ax.tick_params(axis="both", labelsize=sizes["tick"])
     ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.65)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(frameon=False, fontsize=sizes["legend"], loc="upper right", handlelength=2.7)
+    leg = ax.legend(frameon=False, fontsize=sizes["legend"], loc="upper right", bbox_to_anchor=(1.08, 1.08), handlelength=1, alignment="right")
+    for column in leg._legend_handle_box.get_children():
+        column.align = "right"
 
 
 def save_figure(fig, output_dir, stem, pad_inches=None):
@@ -840,7 +842,7 @@ def build_parser():
     parser.add_argument("--end_year", type=int, default=2025)
     parser.add_argument("--min_r2_observations", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--font_size", type=float, default=11.0)
+    parser.add_argument("--font_size", type=float, default=18.0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--grid_size", default="32x64")
     parser.add_argument("--topk", type=int, default=50)
@@ -854,7 +856,7 @@ def build_parser():
     parser.add_argument(
         "--flowmixer_tem_y_input",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help="Use FlowMixer checkpoints trained with TEM Y appended as an input.",
     )
     return parser

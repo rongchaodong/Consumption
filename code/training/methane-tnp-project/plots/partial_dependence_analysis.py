@@ -385,7 +385,7 @@ def predict_feature_curve(
 
 def plot_single_pdp(feature_name, grid_values, mean_predictions, raw_data, output_dir, font_size):
     sizes = font_sizes(font_size)
-    fig, ax = plt.subplots(figsize=(4, 4))
+    fig, ax = plt.subplots(figsize=(4, 3.6))
     ax.plot(grid_values, mean_predictions, color="#1f77b4", linewidth=2.2)
     finite_raw = raw_data[np.isfinite(raw_data)]
     if finite_raw.size:
@@ -395,8 +395,8 @@ def plot_single_pdp(feature_name, grid_values, mean_predictions, raw_data, outpu
         ax.plot(rug, np.full_like(rug, rug_y), "|", color="black", alpha=0.18, markersize=10)
 
     ax.set_title(feature_name, fontsize=sizes["title"])
-    ax.set_xlabel(feature_name, fontsize=sizes["label"])
-    ax.set_ylabel("Predicted CH4 flux (mg m-2 day-1)", fontsize=sizes["label"])
+    # ax.set_xlabel(feature_name, fontsize=sizes["label"])
+    ax.set_ylabel("Predicted CH4 flux", fontsize=sizes["label"])
     ax.tick_params(axis="both", labelsize=sizes["tick"])
     ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.7)
     fig.tight_layout()
@@ -412,13 +412,13 @@ def plot_summary(curves, output_dir, font_size):
     n_features = len(curves)
     ncols = 5
     nrows = math.ceil(n_features / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 4 * nrows))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.6 * nrows))
     axes = np.atleast_1d(axes).reshape(-1)
 
     for ax, (feature_name, grid_values, mean_predictions, _) in zip(axes, curves):
         ax.plot(grid_values, mean_predictions, color="#1f77b4", linewidth=1.9)
         ax.set_title(feature_name, fontsize=sizes["small_title"])
-        ax.set_xlabel(feature_name, fontsize=sizes["small_label"])
+        # ax.set_xlabel(feature_name, fontsize=sizes["small_label"])
         ax.set_ylabel("Predicted CH4", fontsize=sizes["small_label"])
         ax.tick_params(axis="both", labelsize=sizes["small_tick"])
         ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.65)
@@ -502,7 +502,7 @@ def run(args):
     if not curves:
         raise ValueError("No PDP curves were generated.")
 
-    summary_path = plot_summary(curves, output_dir, args.font_size)
+    summary_path = plot_summary(curves, output_dir, 20)
     csv_path = write_curves_csv(curves, output_dir)
     print(f"Saved PDP summary: {summary_path}")
     print(f"Saved PDP curves: {csv_path}")
@@ -524,7 +524,7 @@ def build_parser():
     parser.add_argument("--batch_size", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--font_size", type=float, default=11.0, help="Base font size for PDF figures.")
+    parser.add_argument("--font_size", type=float, default=18.0, help="Base font size for PDF figures.")
 
     parser.add_argument("--with_env", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--driver_only", action="store_true", help="Use only the 17 environmental drivers as model inputs.")

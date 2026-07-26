@@ -336,8 +336,8 @@ def plot_vegetation_type_budget_rows(rows, year, output_dir, font_size):
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.bar(vegetation_types, plot_totals, color=colors)
     ax.set_xlabel("Vegetation type", fontsize=sizes["label"])
-    ax.set_ylabel("Absolute CH4 budget (Tg CH4 yr-1)", fontsize=sizes["label"])
-    ax.set_title(f"Global CH4 Budget by Vegetation Type - {year}", fontsize=sizes["title"], pad=10)
+    ax.set_ylabel("Absolute Methane budget", fontsize=sizes["label"])
+    # ax.set_title(f"Global CH4 Budget by Vegetation Type - {year}", fontsize=sizes["title"], pad=10)
     ax.tick_params(axis="both", labelsize=sizes["tick"])
     ax.grid(axis="y", linestyle=":", linewidth=0.7, alpha=0.7)
 
@@ -761,10 +761,10 @@ def build_parser():
     )
     parser.add_argument("--save_arrays", action="store_true")
     parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--font_size", type=float, default=11.0, help="Base font size for PDF figures.")
+    parser.add_argument("--font_size", type=float, default=18.0, help="Base font size for PDF figures.")
 
     parser.add_argument("--with_env", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--driver_only", action="store_true", help="Use only the 17 environmental drivers as model inputs.")
+    parser.add_argument("--driver_only", action="store_true", help="Use only the 17 environmental drivers as model inputs.", default=True)
     parser.add_argument("--use_temporal", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--driver", action="store_true")
     parser.add_argument("--q10", "--q10_grid", dest="q10", action="store_true")

@@ -415,9 +415,11 @@ def nearest_gridded_neighbours(
         x_spatial = x
         x_grid_flat_spatial = x_grid_flat
 
-    # Get number of neighbors along each dimension.
+    # Use a large enough centered stencil to retain k unique points even at a
+    # clamped grid corner, then select the nearest k points below.
     dim_x = x_spatial.shape[-1]
-    num_grid_spacings = math.ceil(k ** (1 / dim_x))
+    neighbor_radius = math.ceil(k ** (1 / dim_x)) - 1
+    num_candidates = (2 * neighbor_radius + 1) ** dim_x
 
     # Set roll_dims to the actual index if they are specified as (-x, )
     num_dims = len(grid_shape)
@@ -438,8 +440,8 @@ def nearest_gridded_neighbours(
         list(
             itertools.product(
                 torch.arange(
-                    -num_grid_spacings // 2 + num_grid_spacings % 2,
-                    num_grid_spacings // 2 + 1,
+                    -neighbor_radius,
+                    neighbor_radius + 1,
                 ),
                 repeat=dim_x,
             )
@@ -453,10 +455,22 @@ def nearest_gridded_neighbours(
     )
     # Expand the indices of nearest neighbors to account for more than 1.
     nearest_multi_idx_expanded = nearest_multi_idx.unsqueeze(2).expand(
-        -1, -1, (num_grid_spacings + 1 - num_grid_spacings % 2) ** dim_x, -1
+        -1, -1, num_candidates, -1
     )
     # Generate all combinations by adding the offsets to the main neighbor.
     nearest_multi_idx = nearest_multi_idx_expanded + base_grid
+    if k != 1:
+        distance_multi_idx = torch.cat(
+            [
+                (
+                    nearest_multi_idx[..., i]
+                    if i in (roll_dims or ())
+                    else nearest_multi_idx[..., i].clamp(0, grid_shape[i] - 1)
+                ).unsqueeze(-1)
+                for i in range(num_dims)
+            ],
+            dim=-1,
+        )
 
     # If not rolling_dims, do not allow neighbors to go off-grid.
     # Otherwise, roll the grid along the specified dimension.
@@ -525,6 +539,23 @@ def nearest_gridded_neighbours(
         # Back to the original shape.
         original_indices = torch.argsort(indices, dim=-1)
         mask = torch.gather(first_occurrence, dim=-1, index=original_indices)
+
+        # Keep only the k candidates closest to the target. Rolled dimensions
+        # use their unwrapped local coordinates so the grid seam stays local.
+        candidate_spatial = (
+            x_grid_min[:, None, None, :]
+            + distance_multi_idx * x_grid_spacing[:, None, None, :]
+        )
+        candidate_distance = (
+            candidate_spatial - x_spatial.unsqueeze(-2)
+        ).square().sum(dim=-1)
+        candidate_distance = candidate_distance.masked_fill(~mask, float("inf"))
+        top_k_positions = torch.argsort(
+            candidate_distance, dim=-1, stable=True
+        )[..., :k]
+        top_k_mask = torch.zeros_like(mask)
+        top_k_mask.scatter_(-1, top_k_positions, True)
+        mask &= top_k_mask
     else:
         mask = None
 
