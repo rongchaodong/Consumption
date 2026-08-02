@@ -359,7 +359,7 @@ def extrapolation(model_str, config):
               f'Model: {model_str.upper()} | Total Budget: {global_estimation:.2f} Tg CH4/yr', 
               fontsize=14, pad=10)
     
-    save_path = f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}_norm_allneg_1.png'
+    save_path = f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}_norm_allneg_2.png'
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f"世界地图已保存至: {save_path}")
     plt.show()

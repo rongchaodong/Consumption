@@ -19,7 +19,7 @@ config = Config()
 criterion = nn.MSELoss()
 
 parser = argparse.ArgumentParser(description="training base model for methane dataset")
-parser.add_argument("--epoch", type=int, default=100, help="Training epoches")
+parser.add_argument("--epoch", type=int, default=120, help="Training epoches")
 parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
 parser.add_argument("--dataset", type=str, default="TEM", help="Dataset selection: TEM or MeMo")
 parser.add_argument("--task", type=str, default="temporal", help="Task selection for chamber dataset: temporal or spatial")

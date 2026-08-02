@@ -633,12 +633,13 @@ def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
     return splits
 
 class ChamberAllDataset(Dataset):
-    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0):
+    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0, model="lstm"):
         self.config = config
         self.mode = mode
         self.grid_size = grid_size
         self.task_type = task_type
         n_pixels = grid_size * grid_size
+        self.model = model
         
         data_dir = '../../data_processed/chamber/all/'
         
@@ -684,7 +685,7 @@ class ChamberAllDataset(Dataset):
             
             self.x_data = torch.cat([x_train, x_test], dim=0)
             self.y_data = torch.cat([y_train, y_test], dim=0)
-            self.y_data = torch.where(self.y_data <= 0, self.y_data, float('nan'))
+            # self.y_data = torch.where(self.y_data <= 0, self.y_data, float('nan'))
         elif task_type == 'temporal':
             if mode == 'train':
                 self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
@@ -760,21 +761,22 @@ class ChamberAllDataset(Dataset):
         
         # Statistics
         n_exact = n_fallback = n_missing = 0
-        for site, year in self.samples:
-            # sk = f"{float(site.split('_')[0]):.4f}_{float(site.split('_')[1]):.4f}"
-            sk = site
-            if (sk, year) in self.pixel_emb_dict:
-                n_exact += 1
-            elif sk in self.site_mean_emb:
-                n_fallback += 1
-            else:
-                closest = self._find_closest_site(sk)
-                if (closest, year) in self.pixel_emb_dict:
+        if self.model != "lstm":
+            for site, year in self.samples:
+                # sk = f"{float(site.split('_')[0]):.4f}_{float(site.split('_')[1]):.4f}"
+                sk = site
+                if (sk, year) in self.pixel_emb_dict:
                     n_exact += 1
-                elif closest in self.site_mean_emb:
+                elif sk in self.site_mean_emb:
                     n_fallback += 1
                 else:
-                    n_missing += 1
+                    closest = self._find_closest_site(sk)
+                    if (closest, year) in self.pixel_emb_dict:
+                        n_exact += 1
+                    elif closest in self.site_mean_emb:
+                        n_fallback += 1
+                    else:
+                        n_missing += 1
 
         print(f"Loaded {mode}: {len(self.x_data)} samples | "
               f"Exact: {n_exact}, Fallback(mean): {n_fallback}, Missing: {n_missing}")
@@ -816,20 +818,23 @@ class ChamberAllDataset(Dataset):
         n_pixels = self.grid_size * self.grid_size
         
         flag = False
-        if (site_key, year) in self.pixel_emb_dict:
-            pixel_embs = self.pixel_emb_dict[(site_key, year)]
-        elif site_key in self.site_mean_emb:
-            pixel_embs = self.site_mean_emb[site_key]
-            flag = True
-        else:
-            site_key = self._find_closest_site(site_key)
+        pixel_embs = np.zeros((9, 64), dtype=np.float32)
+        all_years_embs = None
+        if self.model != "lstm":
             if (site_key, year) in self.pixel_emb_dict:
                 pixel_embs = self.pixel_emb_dict[(site_key, year)]
             elif site_key in self.site_mean_emb:
                 pixel_embs = self.site_mean_emb[site_key]
                 flag = True
             else:
-                raise ValueError(f"No pixel embedding found for site: {site_key}, year: {year}, even after fallback.")
+                site_key = self._find_closest_site(site_key)
+                if (site_key, year) in self.pixel_emb_dict:
+                    pixel_embs = self.pixel_emb_dict[(site_key, year)]
+                elif site_key in self.site_mean_emb:
+                    pixel_embs = self.site_mean_emb[site_key]
+                    flag = True
+                else:
+                    raise ValueError(f"No pixel embedding found for site: {site_key}, year: {year}, even after fallback.")
         
         if flag:
             # assemble embs from 2017-2025, shape (8, 9, 64)
