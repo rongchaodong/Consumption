@@ -1,4 +1,4 @@
-from alpha_earth import LSTM_AlphaEarth_v2, Base_LSTM
+from alpha_earth import LSTM_AlphaEarth_v2, LSTM_AlphaEarth_v3, Base_LSTM
 import torch
 import torch.nn as nn
 from dataset import ChamberAllDataset, HalfDegreeExtrapolation
@@ -216,18 +216,29 @@ def plot_vegetation_type_ch4_bars(
 
 
 def extrapolation(model_str, config):
+    base_model = None
     if model_str == 'lstm':
         model_builder = lambda: Base_LSTM(config)
         path_template = '../model_save/lstm/chamber_all_baseline.pth'
     elif model_str == 'lstm_alphaearth':
         model_builder = lambda: LSTM_AlphaEarth_v2(config, use_spatial_attn=False)
         path_template = '../model_save/alpha/chamber_all_norm_allneg.pth'
+    elif model_str == 'lstm_alphaearth_v3':
+        model_builder = lambda: LSTM_AlphaEarth_v3(config, use_spatial_attn=False)
+        path_template = '../model_save/alpha/chamber_all_base_alpha_005deg_residual.pth'
+        base_model = Base_LSTM(config).to(config.device)
+        base_model.load_state_dict(torch.load(
+            '../model_save/lstm/chamber_all_baseline.pth',
+            map_location=config.device,
+            weights_only=True,
+        ))
+        base_model.eval()
     else:
-        raise ValueError("model_str must be 'lstm' or 'lstm_alphaearth'")
+        raise ValueError("model_str must be 'lstm', 'lstm_alphaearth', or 'lstm_alphaearth_v3'")
     
     model = model_builder().to(config.device)
     path = path_template
-    model.load_state_dict(torch.load(path, weights_only=True))
+    model.load_state_dict(torch.load(path, map_location=config.device, weights_only=True))
 
     train_dataset = ChamberAllDataset(config, mode='train', task_type='all')
     extrapolation_dataset = HalfDegreeExtrapolation(config, year=2020)
@@ -239,6 +250,7 @@ def extrapolation(model_str, config):
 
     model.eval()
     all_preds = []
+    all_deltas = []
 
     with torch.no_grad():
         for idx, (batch_x, pixel_emb, all_years_embs, flag) in enumerate(extrapolation_loader):
@@ -246,6 +258,15 @@ def extrapolation(model_str, config):
                     batch_x = batch_x.to(config.device)
                     _, prediction = model(batch_x)
                     prediction = prediction.cpu().numpy()
+                    prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
+                elif model_str == 'lstm_alphaearth_v3':
+                    batch_x = batch_x.to(config.device)
+                    pixel_emb = pixel_emb.to(config.device)
+                    _, base_prediction = base_model(batch_x)
+                    _, delta = model(base_prediction, pixel_emb)
+                    prediction = base_prediction + delta
+                    prediction = prediction.cpu().numpy()
+                    all_deltas.append(delta.cpu().numpy() * train_dataset.y_std)
                     prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
                 else:
                     batch_x = batch_x.to(config.device)
@@ -257,6 +278,16 @@ def extrapolation(model_str, config):
                     prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
                 all_preds.append(prediction)
     all_preds = np.concatenate(all_preds, axis=0)
+
+    if all_deltas:
+        delta = np.concatenate(all_deltas, axis=0)
+        annual_delta = delta.mean(axis=1)
+        print(
+            "V3 annual residual |delta| "
+            f"mean={np.mean(np.abs(annual_delta)):.6f}, "
+            f"p95={np.quantile(np.abs(annual_delta), 0.95):.6f}, "
+            f"max={np.max(np.abs(annual_delta)):.6f} mg m-2 day-1"
+        )
 
     lat = extrapolation_dataset.x_data[:, 0, 1].numpy()
     lon = extrapolation_dataset.x_data[:, 0, 2].numpy()
@@ -296,11 +327,12 @@ def extrapolation(model_str, config):
     # 单位换算: Flux (mg m-2 day-1) * Area (m2) * 365 (days) * 1e-15 (mg -> Tg)
     annual_emission_Tg = mean_flux * area_m2 * 365 * 1e-15
     global_estimation = np.sum(annual_emission_Tg)
-    plot_vegetation_type_ch4_bars(
-        extrapolation_dataset,
-        annual_emission_Tg,
-        model_str,
-    )
+    if model_str == 'lstm_alphaearth':
+        plot_vegetation_type_ch4_bars(
+            extrapolation_dataset,
+            annual_emission_Tg,
+            model_str,
+        )
 
     print(f"格点数量: {len(mean_flux)}")
     print(f"Global CH4 Estimation ({extrapolation_dataset.year}): {global_estimation:.2f} Tg CH4/yr")
@@ -359,12 +391,29 @@ def extrapolation(model_str, config):
               f'Model: {model_str.upper()} | Total Budget: {global_estimation:.2f} Tg CH4/yr', 
               fontsize=14, pad=10)
     
-    save_path = f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}_norm_allneg_2.png'
+    output_dir = 'extrapolation_maps'
+    os.makedirs(output_dir, exist_ok=True)
+    save_path = os.path.join(
+        output_dir,
+        f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}.png',
+    )
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f"世界地图已保存至: {save_path}")
     plt.show()
+    plt.close(fig)
 
     return global_estimation, global_map
 
 # extrapolation('lstm_alphaearth', Config())
-extrapolation('lstm', Config())
+config = Config()
+base_budget, base_map = extrapolation('lstm', config)
+residual_budget, residual_map = extrapolation('lstm_alphaearth_v3', config)
+
+difference = residual_map - base_map
+valid = np.isfinite(difference)
+print(
+    "V3 - Base annual map difference: "
+    f"mean={np.mean(difference[valid]):.6f}, "
+    f"max_abs={np.max(np.abs(difference[valid])):.6f} mg m-2 day-1; "
+    f"budget difference={residual_budget - base_budget:.4f} Tg CH4/yr"
+)

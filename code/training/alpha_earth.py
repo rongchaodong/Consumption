@@ -89,3 +89,57 @@ class LSTM_AlphaEarth_v2(nn.Module):
         out, _ = self.lstm(x)
         pred = self.head(out).squeeze(-1)
         return out, pred
+
+
+class LSTM_AlphaEarth_v3(nn.Module):
+    def __init__(self, configs, use_spatial_attn=True):
+        super().__init__()
+        self.use_spatial_attn = use_spatial_attn
+        emb_dim = 64
+        hidden = configs.hidden_size
+
+        if use_spatial_attn:
+            self.spatial_attn = nn.MultiheadAttention(
+                emb_dim, num_heads=4, batch_first=True, dropout=0.2
+            )
+            self.norm = nn.LayerNorm(emb_dim)
+
+        self.encoder = nn.Sequential(
+            nn.Linear(1 + emb_dim, hidden),
+            nn.Dropout(p=0.2),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+            nn.Dropout(p=0.2),
+        )
+        self.lstm = nn.LSTM(
+            hidden,
+            hidden,
+            num_layers=3,
+            batch_first=True,
+            dropout=0.2,
+        )
+        self.head = nn.Linear(hidden, configs.output_size)
+
+        # At initialization raw_residual=0, hence final_prediction=Base exactly.
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, base_prediction, pixel_embs):
+        if pixel_embs.shape[1] == 1:
+            emb = pixel_embs[:, 0, :]
+        elif self.use_spatial_attn:
+            center = pixel_embs.shape[1] // 2
+            query = pixel_embs[:, center : center + 1, :]
+            emb, _ = self.spatial_attn(query, pixel_embs, pixel_embs)
+            emb = self.norm(emb.squeeze(1))
+            emb = 0.5 * emb + 0.5 * pixel_embs.mean(dim=1)
+        else:
+            emb = pixel_embs.mean(dim=1)
+
+        time_steps = base_prediction.shape[1]
+        emb_seq = emb.unsqueeze(1).expand(-1, time_steps, -1)
+        x = torch.cat([base_prediction.unsqueeze(-1), emb_seq], dim=-1)
+        x = self.encoder(x)
+        out, _ = self.lstm(x)
+        raw_residual = self.head(out).squeeze(-1)
+        return out, raw_residual
