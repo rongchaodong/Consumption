@@ -96,6 +96,7 @@ class LSTM_AlphaEarth_v3(nn.Module):
         super().__init__()
         self.use_spatial_attn = use_spatial_attn
         emb_dim = 64
+        self.driver_dim = configs.input_size
         hidden = configs.hidden_size
 
         if use_spatial_attn:
@@ -124,7 +125,7 @@ class LSTM_AlphaEarth_v3(nn.Module):
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
 
-    def forward(self, base_prediction, pixel_embs):
+    def forward(self, base_prediction, pixel_embs, drivers=None):
         if pixel_embs.shape[1] == 1:
             emb = pixel_embs[:, 0, :]
         elif self.use_spatial_attn:
@@ -138,8 +139,78 @@ class LSTM_AlphaEarth_v3(nn.Module):
 
         time_steps = base_prediction.shape[1]
         emb_seq = emb.unsqueeze(1).expand(-1, time_steps, -1)
-        x = torch.cat([base_prediction.unsqueeze(-1), emb_seq], dim=-1)
-        x = self.encoder(x)
+        if drivers is not None:
+            x = torch.cat([drivers, base_prediction.unsqueeze(-1), emb_seq], dim=-1)
+            x = self.encoder(x)
+        else:
+            x = torch.cat([base_prediction.unsqueeze(-1), emb_seq], dim=-1)
+            x = self.encoder(x)
         out, _ = self.lstm(x)
         raw_residual = self.head(out).squeeze(-1)
         return out, raw_residual
+
+
+class LSTM_AlphaEarth_v4(nn.Module):
+    def __init__(self, configs, use_spatial_attn=True):
+        super().__init__()
+        self.use_spatial_attn = use_spatial_attn
+        emb_dim = 64
+        hidden = configs.hidden_size
+        self.driver_dim = configs.input_size
+
+        if use_spatial_attn:
+            self.spatial_attn = nn.MultiheadAttention(
+                emb_dim, num_heads=4, batch_first=True, dropout=0.2
+            )
+            self.norm = nn.LayerNorm(emb_dim)
+
+        self.encoder = nn.Sequential(
+            nn.Linear(self.driver_dim, hidden),
+            nn.Dropout(0.2),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+            nn.Dropout(0.2),
+        )
+
+        self.condition = nn.Linear(emb_dim, hidden * 2)
+        nn.init.zeros_(self.condition.weight)
+        nn.init.zeros_(self.condition.bias)
+
+        self.lstm = nn.LSTM(
+            hidden,
+            hidden,
+            num_layers=3,
+            batch_first=True,
+            dropout=0.2,
+        )
+
+        self.head = nn.Linear(hidden, configs.output_size)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, pixel_embs, drivers):
+        if pixel_embs.shape[1] == 1:
+            emb = pixel_embs[:, 0, :]
+        elif self.use_spatial_attn:
+            center = pixel_embs.shape[1] // 2
+            query = pixel_embs[:, center:center + 1, :]
+            emb, _ = self.spatial_attn(query, pixel_embs, pixel_embs)
+            emb = self.norm(emb.squeeze(1))
+            emb = 0.5 * emb + 0.5 * pixel_embs.mean(dim=1)
+        else:
+            emb = pixel_embs.mean(dim=1)
+
+
+        x = drivers
+        x = self.encoder(x)
+
+        gamma, beta = self.condition(emb).chunk(2, dim=-1)
+        gamma = torch.tanh(gamma).unsqueeze(1)
+        beta = beta.unsqueeze(1)
+
+        x = x * (1 + gamma) + beta
+
+        out, _ = self.lstm(x)
+        final_out = self.head(out).squeeze(-1)
+
+        return out, final_out

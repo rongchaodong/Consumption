@@ -1,4 +1,4 @@
-"""Train a residual model using only Base-LSTM prediction and AlphaEarth."""
+"""Train the v3 residual model or the v4 AlphaEarth-conditioned LSTM."""
 import argparse
 import logging
 import os
@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from sklearn.metrics import mean_squared_error, r2_score
 from torch.utils.data import DataLoader
 
-from alpha_earth import Base_LSTM, LSTM_AlphaEarth_v3
+from alpha_earth import Base_LSTM, LSTM_AlphaEarth_v3, LSTM_AlphaEarth_v4
 from config import Config
 from dataset import ChamberAllDataset
 
@@ -21,9 +21,10 @@ parser.add_argument("--lr", type=float, default=1e-3)
 parser.add_argument("--task", default="temporal", choices=["temporal", "all"])
 parser.add_argument("--batch_size", type=int, default=32)
 parser.add_argument("--random_seed", type=int, default=42)
-parser.add_argument("--lambda_base", type=float, default=1.0)
+parser.add_argument("--lambda_base", type=float, default=0.0)
 parser.add_argument("--lambda_annual", type=float, default=0.0)
 parser.add_argument("--alphaearth", default="005deg", choices=["005deg", "10m"])
+parser.add_argument("--model", default="v3", choices=["v3", "v4"])
 
 
 def make_datasets(config, task, model, normalizer=None, alphaearth="10m"):
@@ -116,7 +117,7 @@ def train_residual(model, base_model, loader, config, args, checkpoint):
 
             with torch.no_grad():
                 _, base_pred = base_model(x)
-            _, delta = model(base_pred, alphaearth)
+            _, delta = model(base_pred, alphaearth, drivers=None)
             final_pred = base_pred + delta
 
             loss, site_loss, base_loss, annual_loss = residual_loss(
@@ -149,6 +150,67 @@ def train_residual(model, base_model, loader, config, args, checkpoint):
     torch.save(model.state_dict(), checkpoint)
 
 
+def train_v4(model, loader, config, args, checkpoint):
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=args.epoch, eta_min=1e-6
+    )
+
+    for epoch in range(args.epoch):
+        model.train()
+        running_loss = 0.0
+
+        for x, alphaearth, _all_years, _flag, target in loader:
+            x = x.to(config.device)
+            alphaearth = alphaearth.to(config.device)
+            target = target.to(config.device)
+
+            _, pred = model(alphaearth, x)
+            mask = ~torch.isnan(target)
+            loss = F.mse_loss(pred[mask], target[mask])
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            running_loss += loss.item()
+
+        scheduler.step()
+        message = (
+            f"V4 epoch {epoch + 1}/{args.epoch}, "
+            f"loss={running_loss / len(loader):.6f}"
+        )
+        print(message)
+        logging.info(message)
+
+    os.makedirs(os.path.dirname(checkpoint), exist_ok=True)
+    torch.save(model.state_dict(), checkpoint)
+
+
+def evaluate_v4(model, loader, config):
+    model.eval()
+    pred_all, target_all = [], []
+
+    with torch.no_grad():
+        for x, alphaearth, _all_years, _flag, target in loader:
+            x = x.to(config.device)
+            alphaearth = alphaearth.to(config.device)
+            _, pred = model(alphaearth, x)
+            pred_all.append(pred.cpu().numpy())
+            target_all.append(target.numpy())
+
+    pred = np.concatenate(pred_all).reshape(-1)
+    target = np.concatenate(target_all).reshape(-1)
+    mask = ~np.isnan(target)
+    metrics = {
+        "rmse": np.sqrt(mean_squared_error(target[mask], pred[mask])),
+        "r2": r2_score(target[mask], pred[mask]),
+    }
+    print(metrics)
+    logging.info(metrics)
+    return metrics
+
+
 def evaluate(base_model, residual_model, loader, dataset, config):
     base_model.eval()
     residual_model.eval()
@@ -161,7 +223,7 @@ def evaluate(base_model, residual_model, loader, dataset, config):
             x = x.to(config.device)
             alphaearth = alphaearth.to(config.device)
             _, base_pred = base_model(x)
-            _, delta = residual_model(base_pred, alphaearth)
+            _, delta = residual_model(base_pred, alphaearth, drivers=None)
             final_pred = base_pred + delta
 
             base_all.append(base_pred.cpu().numpy() * y_std + y_mean)
@@ -198,11 +260,34 @@ def main():
     config = Config()
     os.makedirs("log", exist_ok=True)
     logging.basicConfig(
-        filename=f"log/chamber_residual_{args.task}_{args.alphaearth}.log",
+        filename=f"log/chamber_{args.model}_{args.task}_{args.alphaearth}.log",
         filemode="a",
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
     )
+
+    if args.model == "v4":
+        train_dataset, test_dataset = make_datasets(
+            config, args.task, "alpha", alphaearth=args.alphaearth
+        )
+        train_loader = DataLoader(
+            train_dataset, batch_size=args.batch_size, shuffle=True
+        )
+        model = LSTM_AlphaEarth_v4(
+            config, use_spatial_attn=False
+        ).to(config.device)
+        checkpoint = (
+            f"../model_save/alpha/chamber_{args.task}_alpha_"
+            f"{args.alphaearth}_condition_v4.pth"
+        )
+        train_v4(model, train_loader, config, args, checkpoint)
+
+        evaluation_dataset = test_dataset or train_dataset
+        evaluation_loader = DataLoader(
+            evaluation_dataset, batch_size=args.batch_size, shuffle=False
+        )
+        evaluate_v4(model, evaluation_loader, config)
+        return
 
     base_train, _ = make_datasets(config, args.task, "lstm")
     base_loader = DataLoader(

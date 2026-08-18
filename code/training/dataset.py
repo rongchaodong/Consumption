@@ -633,9 +633,12 @@ def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
     return splits
 
 class ChamberAllDataset(Dataset):
-    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0, model="lstm"):
+    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0, model="lstm", alphaearth="10m"):
         self.config = config
         self.mode = mode
+        self.alphaearth = alphaearth
+        if alphaearth == "005deg":
+            grid_size = 1
         self.grid_size = grid_size
         self.task_type = task_type
         n_pixels = grid_size * grid_size
@@ -645,9 +648,12 @@ class ChamberAllDataset(Dataset):
         
         # ---- Load pixel-level embeddings ----
         import pandas as pd
-        alphaearth_df = pd.read_csv(
-            f'../../Dataset/driver/AlphaEarth_Annual_{grid_size}x{grid_size}_10m.csv'
+        alphaearth_file = (
+            '../../Dataset/driver/AlphaEarth_Annual_1x1_005deg_2020.csv'
+            if alphaearth == "005deg"
+            else f'../../Dataset/driver/AlphaEarth_Annual_{grid_size}x{grid_size}_10m.csv'
         )
+        alphaearth_df = pd.read_csv(alphaearth_file)
         band_cols = [f'A{i:02d}' for i in range(64)]
         
         # (site, year) -> [n_pixels, 64]
@@ -818,10 +824,14 @@ class ChamberAllDataset(Dataset):
         n_pixels = self.grid_size * self.grid_size
         
         flag = False
-        pixel_embs = np.zeros((9, 64), dtype=np.float32)
+        pixel_embs = np.zeros((n_pixels, 64), dtype=np.float32)
         all_years_embs = None
         if self.model != "lstm":
-            if (site_key, year) in self.pixel_emb_dict:
+            if self.alphaearth == "005deg":
+                if site_key not in self.site_mean_emb:
+                    site_key = self._find_closest_site(site_key)
+                pixel_embs = self.site_mean_emb[site_key]
+            elif (site_key, year) in self.pixel_emb_dict:
                 pixel_embs = self.pixel_emb_dict[(site_key, year)]
             elif site_key in self.site_mean_emb:
                 pixel_embs = self.site_mean_emb[site_key]
@@ -855,7 +865,8 @@ class ChamberAllDataset(Dataset):
         # x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
         x_features = x_normalized[:, 3:]
 
-        y_normalized = (y_raw - self.y_mean) / self.y_std
+        # y_normalized = (y_raw - self.y_mean) / self.y_std
+        y_normalized = y_raw
         
         return x_features, pixel_embs, all_years_embs, flag, y_normalized
 
