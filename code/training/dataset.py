@@ -865,8 +865,8 @@ class ChamberAllDataset(Dataset):
         # x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
         x_features = x_normalized[:, 3:]
 
-        # y_normalized = (y_raw - self.y_mean) / self.y_std
-        y_normalized = y_raw
+        y_normalized = (y_raw - self.y_mean) / self.y_std
+        # y_normalized = y_raw
         
         return x_features, pixel_embs, all_years_embs, flag, y_normalized
 

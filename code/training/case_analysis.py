@@ -65,7 +65,7 @@ driver_linestyles = {
 def build_model(model_str, cfg):
     if model_str == 'lstm':
         model = Base_LSTM(cfg).to(cfg.device)
-        path = '../model_save/lstm/chamber_all_baseline.pth'
+        path = '../model_save/lstm/chamber_all_baseline_ynorm.pth'
     elif model_str == 'lstm_alphaearth':
         model = LSTM_AlphaEarth_v2(cfg, use_spatial_attn=False).to(cfg.device)
         path = '../model_save/alpha/chamber_all_norm_allneg.pth'

@@ -33,6 +33,10 @@ args = parser.parse_args()
 from config import Config
 config = Config(interpolation=False)
 
+
+def denormalize_chamber_y(values, dataset):
+    return values * np.asarray(dataset.y_std) + np.asarray(dataset.y_mean)
+
 plt.rcParams['font.family'] = 'serif'
 plt.rcParams['font.serif'] = ['Times New Roman']
 
@@ -273,7 +277,7 @@ def draw_all_chamber_plots(model_keys: list):
                 dataset=test_dataset).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
         elif model_key == "LSTM":
-            path = f'../model_save/lstm/chamber_temporal_baseline.pth'
+            path = f'../model_save/lstm/chamber_temporal_baseline_ynorm.pth'
             model = Base_LSTM(config).to(config.device)
             model.load_state_dict(torch.load(path, weights_only=True))
             test_dataset = ChamberAllDataset(config, mode='test')
@@ -298,6 +302,8 @@ def draw_all_chamber_plots(model_keys: list):
             train_dataloader = DataLoader(train_dataset, batch_size=1, shuffle=False)
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
+        test_dataset.y_mean = train_dataset.y_mean
+        test_dataset.y_std = train_dataset.y_std
 
         model.eval()
         predictions_list = []
@@ -329,7 +335,10 @@ def draw_all_chamber_plots(model_keys: list):
                     batch_x = batch_x.to(config.device)
                     pixel_emb = pixel_emb.to(config.device)
                     _, prediction = model(batch_x)
-                    predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                    prediction = denormalize_chamber_y(
+                        prediction.cpu().numpy(), train_dataset
+                    )
+                    predictions_list.append(prediction.reshape(-1))
             else:
                 for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
                     batch_x = batch_x.to(config.device)
@@ -337,7 +346,10 @@ def draw_all_chamber_plots(model_keys: list):
                     all_years_embs = all_years_embs.to(config.device)
                     flag = flag.to(config.device)
                     _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
-                    predictions_list.append(prediction.cpu().numpy().reshape(-1))
+                    prediction = denormalize_chamber_y(
+                        prediction.cpu().numpy(), train_dataset
+                    )
+                    predictions_list.append(prediction.reshape(-1))
         
         all_model_predictions[model_key] = predictions_list
 
@@ -354,8 +366,8 @@ def draw_all_chamber_plots(model_keys: list):
         #     batch_y = batch[-2] if len(batch) > 2 else batch[1]
         #     targets_list.append(batch_y.cpu().numpy().reshape(-1))
         for batch_x, pixel_emb, all_years_embs, flag, batch_y in test_dataloader:
-            batch_y = batch_y.to(config.device)
-            targets_list.append(batch_y.cpu().numpy().reshape(-1))
+            batch_y = denormalize_chamber_y(batch_y.numpy(), train_dataset)
+            targets_list.append(batch_y.reshape(-1))
     
     print(f"Total samples: {len(targets_list)}")
     colors = ['orange', 'purple', 'red', 'orange', 'brown']
@@ -416,7 +428,7 @@ def draw_spatial_map(model_str):
     for i in range(5):
         fold = fold + 1
         if model_str == 'lstm':
-            path = f'../model_save/lstm/chamber_spatial_baseline_fold{fold}.pth'
+            path = f'../model_save/lstm/chamber_spatial_baseline_ynorm_fold{fold}.pth'
         elif model_str == 'lstm_alphaearth':
             path = f'../model_save/alpha/chamber_spatial_residual_fold{fold}.pth'
         model.load_state_dict(torch.load(path, weights_only=True))
@@ -424,6 +436,8 @@ def draw_spatial_map(model_str):
         test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', fold=fold-1)
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
+        test_dataset.y_mean = train_dataset.y_mean
+        test_dataset.y_std = train_dataset.y_std
         test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
 
         model.eval()
@@ -434,11 +448,15 @@ def draw_spatial_map(model_str):
                 for idx, (batch_x, pixel_emb, all_years_embs, flag, batch_y) in enumerate(test_dataloader):
                     batch_x = batch_x.to(config.device)
                     _, prediction = model(batch_x)
-                    prediction = prediction.cpu().numpy().reshape(-1)
+                    prediction = denormalize_chamber_y(
+                        prediction.cpu().numpy(), train_dataset
+                    ).reshape(-1)
 
                     site = test_dataset.samples[idx][0]
                     year = test_dataset.samples[idx][1]
-                    batch_y = batch_y.cpu().numpy().reshape(-1)
+                    batch_y = denormalize_chamber_y(
+                        batch_y.numpy(), train_dataset
+                    ).reshape(-1)
                     mask = ~np.isnan(batch_y)
 
                     site_trues[site].extend(batch_y[mask])
@@ -451,13 +469,17 @@ def draw_spatial_map(model_str):
                     all_years_embs = all_years_embs.to(config.device)
                     flag = flag.to(config.device)
                     _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
-                    prediction = prediction.cpu().numpy().reshape(-1)
+                    prediction = denormalize_chamber_y(
+                        prediction.cpu().numpy(), train_dataset
+                    ).reshape(-1)
 
                     site = test_dataset.samples[idx][0]
                     year = test_dataset.samples[idx][1]
                     all_predictions[(site, year)] = prediction
 
-                    batch_y = batch_y.cpu().numpy().reshape(-1)
+                    batch_y = denormalize_chamber_y(
+                        batch_y.numpy(), train_dataset
+                    ).reshape(-1)
                     mask = ~np.isnan(batch_y)
                     site_trues[site].extend(batch_y[mask])
                     site_preds[site].extend(prediction[mask])
@@ -582,7 +604,7 @@ def draw_r2_scatter_analysis(model_str: str, r2_floor: float = -10.0, r2_ceiling
                     'temperature', 'vapor_pressure', 'soil_moisture']
     if model_str == 'lstm':
         model_builder = lambda: Base_LSTM(config)
-        path_template = '../model_save/lstm/chamber_spatial_baseline_fold{fold}.pth'
+        path_template = '../model_save/lstm/chamber_spatial_baseline_ynorm_fold{fold}.pth'
     elif model_str == 'lstm_alphaearth':
         model_builder = lambda: LSTM_AlphaEarth_v2(config, use_spatial_attn=False)
         path_template = '../model_save/alpha/chamber_spatial_residual_fold{fold}.pth'
@@ -602,6 +624,8 @@ def draw_r2_scatter_analysis(model_str: str, r2_floor: float = -10.0, r2_ceiling
         test_dataset = ChamberAllDataset(config, mode='test', task_type='spatial', fold=fold - 1)
         test_dataset.mean_vals = train_dataset.mean_vals
         test_dataset.std_vals = train_dataset.std_vals
+        test_dataset.y_mean = train_dataset.y_mean
+        test_dataset.y_std = train_dataset.y_std
         test_dataloader = DataLoader(test_dataset, batch_size=1, shuffle=False)
 
         f_mean = test_dataset.mean_vals.cpu().numpy() if torch.is_tensor(test_dataset.mean_vals) else test_dataset.mean_vals
@@ -622,8 +646,12 @@ def draw_r2_scatter_analysis(model_str: str, r2_floor: float = -10.0, r2_ceiling
                     flag = flag.to(config.device)
                     _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
 
-                prediction = prediction.cpu().numpy().reshape(-1)
-                batch_y = batch_y.cpu().numpy().reshape(-1)
+                prediction = denormalize_chamber_y(
+                    prediction.cpu().numpy(), train_dataset
+                ).reshape(-1)
+                batch_y = denormalize_chamber_y(
+                    batch_y.numpy(), train_dataset
+                ).reshape(-1)
 
                 batch_x_np = batch_x.cpu().numpy().reshape(-1, len(driver_names))
                 batch_x_unnorm = batch_x_np * f_std + f_mean

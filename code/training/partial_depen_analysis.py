@@ -21,7 +21,7 @@ args = parser.parse_args()
 def build_model(model_name):
     if model_name == 'lstm':
         model = Base_LSTM(config).to(config.device)
-        model.load_state_dict(torch.load('../model_save/lstm/chamber_all_baseline.pth', weights_only=True))
+        model.load_state_dict(torch.load('../model_save/lstm/chamber_all_baseline_ynorm.pth', weights_only=True))
     else:
         model = LSTM_AlphaEarth_v2(config, use_spatial_attn=False).to(config.device)
         model.load_state_dict(torch.load('../model_save/alpha/chamber_all_norm_allneg.pth', weights_only=True))

@@ -219,16 +219,16 @@ def extrapolation(model_str, config):
     base_model = None
     if model_str == 'lstm':
         model_builder = lambda: Base_LSTM(config)
-        path_template = '../model_save/lstm/chamber_all_baseline.pth'
+        path_template = '../model_save/lstm/chamber_all_baseline_ynorm.pth'
     elif model_str == 'lstm_alphaearth':
         model_builder = lambda: LSTM_AlphaEarth_v2(config, use_spatial_attn=False)
         path_template = '../model_save/alpha/chamber_all_norm_allneg.pth'
     elif model_str == 'lstm_alphaearth_v3':
         model_builder = lambda: LSTM_AlphaEarth_v3(config, use_spatial_attn=False)
-        path_template = '../model_save/alpha/chamber_all_base_alpha_005deg_residual.pth'
+        path_template = '../model_save/alpha/chamber_all_base_alpha_005deg_residual_ynorm.pth'
         base_model = Base_LSTM(config).to(config.device)
         base_model.load_state_dict(torch.load(
-            '../model_save/lstm/chamber_all_baseline.pth',
+            '../model_save/lstm/chamber_all_baseline_ynorm.pth',
             map_location=config.device,
             weights_only=True,
         ))
@@ -258,7 +258,6 @@ def extrapolation(model_str, config):
                     batch_x = batch_x.to(config.device)
                     _, prediction = model(batch_x)
                     prediction = prediction.cpu().numpy()
-                    prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
                 elif model_str == 'lstm_alphaearth_v3':
                     batch_x = batch_x.to(config.device)
                     pixel_emb = pixel_emb.to(config.device)
@@ -266,8 +265,9 @@ def extrapolation(model_str, config):
                     _, delta = model(base_prediction, pixel_emb)
                     prediction = base_prediction + delta
                     prediction = prediction.cpu().numpy()
-                    all_deltas.append(delta.cpu().numpy() * train_dataset.y_std)
-                    prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
+                    all_deltas.append(
+                        delta.cpu().numpy() * np.asarray(train_dataset.y_std)
+                    )
                 else:
                     batch_x = batch_x.to(config.device)
                     pixel_emb = pixel_emb.to(config.device)
@@ -275,7 +275,10 @@ def extrapolation(model_str, config):
                     flag = flag.to(config.device)
                     _, prediction = model(batch_x, pixel_emb, all_years_embs, flag)
                     prediction = prediction.cpu().numpy()
-                    prediction = (prediction * train_dataset.y_std) + train_dataset.y_mean
+                prediction = (
+                    prediction * np.asarray(train_dataset.y_std)
+                    + np.asarray(train_dataset.y_mean)
+                )
                 all_preds.append(prediction)
     all_preds = np.concatenate(all_preds, axis=0)
 
@@ -395,7 +398,7 @@ def extrapolation(model_str, config):
     os.makedirs(output_dir, exist_ok=True)
     save_path = os.path.join(
         output_dir,
-        f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}.png',
+        f'Global_CH4_Map_{model_str}_{extrapolation_dataset.year}_ynorm.png',
     )
     plt.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f"世界地图已保存至: {save_path}")

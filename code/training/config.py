@@ -74,35 +74,15 @@ class Config:
 
         self.num_context_years = 4
 
-        # --- Constrained residual spatial downscaler ---
-        # Disabled by default so every existing Base_LSTM/LSTM_AlphaEarth_v2
-        # training and inference command keeps its current behavior.
+        # Residual U-Net
         self.use_residual_unet = False
-        self.base_lstm_ckpt = '../model_save/lstm/chamber_all_baseline.pth'
+        self.base_lstm_ckpt = '../model_save/lstm/chamber_all_baseline_ynorm.pth'
         self.freeze_base_lstm = True
-
         self.alphaearth_channels = 64
-        self.residual_driver_channels = self.input_size
         self.residual_hidden = 64
         self.residual_depth = 3
-        self.residual_norm = 'group'
-        self.residual_activation = 'gelu'
-        self.residual_gate_bias = -4.0
-        self.residual_drivers_layout = 'nchw'
-        self.residual_alphaearth_layout = 'nchw'
-
-        # max_delta has the same units as base_hr/site_labels. The new pipeline
-        # defaults to physical mg CH4 m-2 day-1 so this bound is month-invariant.
-        self.residual_value_space = 'physical'
-        self.max_delta = 0.25
-        self.residual_base_reduction = 'month'  # month, mean, last, or none (T=1)
-        # Nearest is a deliberate broadcast: with aligned integer-scale grids,
-        # average-pooling base_hr exactly recovers the trusted coarse Base map.
-        self.residual_upsample_mode = 'nearest'
-
+        self.max_delta = 0.25  # normalized-Y units
         self.lambda_site = 1.0
         self.lambda_coarse = 1.0
         self.lambda_residual = 0.1
         self.lambda_tv = 0.01
-        self.site_coords_normalized = False
-        self.residual_require_site_supervision = True

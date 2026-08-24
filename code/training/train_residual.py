@@ -187,7 +187,7 @@ def train_v4(model, loader, config, args, checkpoint):
     torch.save(model.state_dict(), checkpoint)
 
 
-def evaluate_v4(model, loader, config):
+def evaluate_v4(model, loader, config, y_mean, y_std):
     model.eval()
     pred_all, target_all = [], []
 
@@ -195,9 +195,10 @@ def evaluate_v4(model, loader, config):
         for x, alphaearth, _all_years, _flag, target in loader:
             x = x.to(config.device)
             alphaearth = alphaearth.to(config.device)
+            target = target.to(config.device)
             _, pred = model(alphaearth, x)
-            pred_all.append(pred.cpu().numpy())
-            target_all.append(target.numpy())
+            pred_all.append((pred * y_std + y_mean).cpu().numpy())
+            target_all.append((target * y_std + y_mean).cpu().numpy())
 
     pred = np.concatenate(pred_all).reshape(-1)
     target = np.concatenate(target_all).reshape(-1)
@@ -211,25 +212,24 @@ def evaluate_v4(model, loader, config):
     return metrics
 
 
-def evaluate(base_model, residual_model, loader, dataset, config):
+def evaluate(base_model, residual_model, loader, config, y_mean, y_std):
     base_model.eval()
     residual_model.eval()
     base_all, final_all, target_all, delta_all = [], [], [], []
-    y_mean = np.asarray(dataset.y_mean)
-    y_std = np.asarray(dataset.y_std)
 
     with torch.no_grad():
         for x, alphaearth, _all_years, _flag, target in loader:
             x = x.to(config.device)
             alphaearth = alphaearth.to(config.device)
+            target = target.to(config.device)
             _, base_pred = base_model(x)
             _, delta = residual_model(base_pred, alphaearth, drivers=None)
             final_pred = base_pred + delta
 
-            base_all.append(base_pred.cpu().numpy() * y_std + y_mean)
-            final_all.append(final_pred.cpu().numpy() * y_std + y_mean)
-            target_all.append(target.numpy() * y_std + y_mean)
-            delta_all.append(delta.cpu().numpy() * y_std)
+            base_all.append((base_pred * y_std + y_mean).cpu().numpy())
+            final_all.append((final_pred * y_std + y_mean).cpu().numpy())
+            target_all.append((target * y_std + y_mean).cpu().numpy())
+            delta_all.append((delta * y_std).cpu().numpy())
 
     base = np.concatenate(base_all).reshape(-1)
     final = np.concatenate(final_all).reshape(-1)
@@ -260,7 +260,7 @@ def main():
     config = Config()
     os.makedirs("log", exist_ok=True)
     logging.basicConfig(
-        filename=f"log/chamber_{args.model}_{args.task}_{args.alphaearth}.log",
+        filename=f"log/chamber_{args.model}_{args.task}_{args.alphaearth}_ynorm.log",
         filemode="a",
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
@@ -276,9 +276,15 @@ def main():
         model = LSTM_AlphaEarth_v4(
             config, use_spatial_attn=False
         ).to(config.device)
+        y_mean = torch.as_tensor(
+            train_dataset.y_mean, dtype=torch.float32, device=config.device
+        )
+        y_std = torch.as_tensor(
+            train_dataset.y_std, dtype=torch.float32, device=config.device
+        )
         checkpoint = (
             f"../model_save/alpha/chamber_{args.task}_alpha_"
-            f"{args.alphaearth}_condition_v4.pth"
+            f"{args.alphaearth}_condition_v4_ynorm.pth"
         )
         train_v4(model, train_loader, config, args, checkpoint)
 
@@ -286,14 +292,20 @@ def main():
         evaluation_loader = DataLoader(
             evaluation_dataset, batch_size=args.batch_size, shuffle=False
         )
-        evaluate_v4(model, evaluation_loader, config)
+        evaluate_v4(
+            model,
+            evaluation_loader,
+            config,
+            y_mean,
+            y_std,
+        )
         return
 
     base_train, _ = make_datasets(config, args.task, "lstm")
     base_loader = DataLoader(
         base_train, batch_size=args.batch_size, shuffle=True
     )
-    base_checkpoint = f"../model_save/lstm/chamber_{args.task}_baseline.pth"
+    base_checkpoint = f"../model_save/lstm/chamber_{args.task}_baseline_ynorm.pth"
     base_model = Base_LSTM(config).to(config.device)
     if os.path.exists(base_checkpoint):
         base_model.load_state_dict(
@@ -317,7 +329,8 @@ def main():
         config, use_spatial_attn=False
     ).to(config.device)
     residual_checkpoint = (
-        f"../model_save/alpha/chamber_{args.task}_base_alpha_{args.alphaearth}_residual.pth"
+        f"../model_save/alpha/chamber_{args.task}_base_alpha_"
+        f"{args.alphaearth}_residual_ynorm.pth"
     )
     train_residual(
         residual_model,
@@ -332,7 +345,20 @@ def main():
     evaluation_loader = DataLoader(
         evaluation_dataset, batch_size=args.batch_size, shuffle=False
     )
-    evaluate(base_model, residual_model, evaluation_loader, base_train, config)
+    y_mean = torch.as_tensor(
+        base_train.y_mean, dtype=torch.float32, device=config.device
+    )
+    y_std = torch.as_tensor(
+        base_train.y_std, dtype=torch.float32, device=config.device
+    )
+    evaluate(
+        base_model,
+        residual_model,
+        evaluation_loader,
+        config,
+        y_mean,
+        y_std,
+    )
 
 
 if __name__ == "__main__":
