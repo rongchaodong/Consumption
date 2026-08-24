@@ -303,7 +303,6 @@ def run_unet():
         config.alphaearth_channels,
         config.residual_hidden,
         config.residual_depth,
-        config.max_delta,
     ).to(config.device)
     unet.load_state_dict(torch.load(
         ROOT / "code/model_save/residual_unet/residual_downscaler_005deg_ynorm.pth",

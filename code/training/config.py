@@ -81,7 +81,6 @@ class Config:
         self.alphaearth_channels = 64
         self.residual_hidden = 64
         self.residual_depth = 3
-        self.max_delta = 0.25  # normalized-Y units
         self.lambda_site = 1.0
         self.lambda_coarse = 1.0
         self.lambda_residual = 0.1

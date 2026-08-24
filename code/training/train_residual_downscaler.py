@@ -43,11 +43,9 @@ class ResidualUNetDownscaler(nn.Module):
         alphaearth_channels=64,
         hidden_channels=64,
         depth=3,
-        max_delta=0.25,
     ):
         super().__init__()
         self.depth = depth
-        self.max_delta = max_delta
 
         channels = [hidden_channels * 2**level for level in range(depth)]
         self.encoders = nn.ModuleList()
@@ -102,7 +100,7 @@ class ResidualUNetDownscaler(nn.Module):
 
         raw = self.residual_head(x)[..., :height, :width]
         gate = torch.sigmoid(self.gate_head(x)[..., :height, :width])
-        residual = self.max_delta * torch.tanh(raw) * gate
+        residual = raw * gate
         return base_hr + residual, residual, gate
 
 
@@ -294,7 +292,6 @@ def train_residual_downscaler(
         alphaearth_channels=config.alphaearth_channels,
         hidden_channels=config.residual_hidden,
         depth=config.residual_depth,
-        max_delta=config.max_delta,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
@@ -380,7 +377,7 @@ def main():
 
     config = Config(batch_size=args.batch_size)
     logging.info(
-        "start year=%s tile_size=%s batch_size=%s epochs=%s lr=%s",
+        "start year=%s tile_size=%s batch_size=%s epochs=%s lr=%s residual=raw*gate",
         args.year, args.tile_size, args.batch_size, args.epoch, args.lr,
     )
     dataset = ResidualTileDataset(args.year, args.tile_size)
