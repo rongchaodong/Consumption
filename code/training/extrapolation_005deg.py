@@ -1,5 +1,7 @@
-"""Stream 2020 global inference on the native 0.05-degree AlphaEarth grid."""
+"""Stream global inference on the native 0.05-degree AlphaEarth grid."""
 
+import argparse
+import csv
 from pathlib import Path
 
 import cartopy.crs as ccrs
@@ -19,7 +21,13 @@ from train_residual_downscaler import ResidualUNetDownscaler, base_lstm_for_tile
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER_DIR = ROOT / "Dataset/driver"
 VRT = ROOT / "Dataset/AlphaEarthEmbedding/AlphaEarth_64D_2020_0p05deg_mean.vrt"
-OUTPUT_DIR = Path(__file__).resolve().parent / "extrapolation_maps"
+AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
+STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
+UNET_CHECKPOINT = (
+    ROOT / "code/model_save/residual_unet/"
+    "residual_downscaler_005deg_history_static_ae_ynorm.pth"
+)
+OUTPUT_DIR = Path(__file__).resolve().parent / "extrapolation_maps/static_ae_history"
 YEAR = 2020
 
 STATIC = [
@@ -27,6 +35,12 @@ STATIC = [
     "vegetation_type_11", "climatetype", "SOC",
 ]
 CLIMATE = ["PREC", "SOLR", "TAIR", "VAPR"]
+
+
+def alphaearth_path(year):
+    if year < 2017:
+        return STATIC_AE
+    return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
 def load_array(path, variable):
@@ -278,14 +292,16 @@ def run():
     print(f"Maps saved in {OUTPUT_DIR}")
 
 
-def run_unet():
+def run_unet(year):
     config = Config()
     if config.device.type == "cpu":
         torch.set_num_threads(8)
 
     data_dir = ROOT / "data_processed/residual_005deg"
-    coarse = np.load(data_dir / f"coarse_drivers_{YEAR}.npy", mmap_mode="r")
-    soil = np.load(data_dir / f"soil_moisture_{YEAR}.npy", mmap_mode="r")
+    coarse = np.load(data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r")
+    soil = np.load(data_dir / f"soil_moisture_{year}.npy", mmap_mode="r")
+    vrt = alphaearth_path(year)
+    ae_label = "static 2017-2025 mean AE" if year < 2017 else f"annual {year} AE"
     stats = np.load(data_dir / "normalization_all.npz")
     x_mean = stats["x_mean"].astype(np.float32)
     x_std = stats["x_std"].astype(np.float32)
@@ -305,7 +321,7 @@ def run_unet():
         config.residual_depth,
     ).to(config.device)
     unet.load_state_dict(torch.load(
-        ROOT / "code/model_save/residual_unet/residual_downscaler_005deg_ynorm.pth",
+        UNET_CHECKPOINT,
         map_location=config.device,
         weights_only=True,
     ))
@@ -328,7 +344,7 @@ def run_unet():
     max_gate_map = np.full((height, width), np.nan, dtype=np.float32)
 
     processed = 0
-    with rasterio.open(VRT) as source, torch.inference_mode():
+    with rasterio.open(vrt) as source, torch.inference_mode():
         for row_index, row0 in enumerate(row_starts):
             row_write0 = row0
             if row_index and row0 < row_starts[row_index - 1] + tile_size:
@@ -428,12 +444,12 @@ def run_unet():
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     outputs = {
-        f"Global_CH4_Map_lstm_{YEAR}_005deg_ynorm.tif": base_map,
-        f"Global_CH4_Map_lstm_alphaearth_unet_{YEAR}_005deg_ynorm.tif": final_map,
-        f"Global_CH4_Residual_unet_{YEAR}_005deg_ynorm.tif": residual_map,
-        f"Global_CH4_Gate_unet_{YEAR}_005deg_ynorm.tif": gate_map,
-        f"Global_CH4_MaxAbsResidual_unet_{YEAR}_005deg_ynorm.tif": max_abs_residual_map,
-        f"Global_CH4_MaxGate_unet_{YEAR}_005deg_ynorm.tif": max_gate_map,
+        f"Global_CH4_Map_lstm_{year}_005deg_ynorm.tif": base_map,
+        f"Global_CH4_Map_lstm_alphaearth_unet_{year}_005deg_ynorm.tif": final_map,
+        f"Global_CH4_Residual_unet_{year}_005deg_ynorm.tif": residual_map,
+        f"Global_CH4_Gate_unet_{year}_005deg_ynorm.tif": gate_map,
+        f"Global_CH4_MaxAbsResidual_unet_{year}_005deg_ynorm.tif": max_abs_residual_map,
+        f"Global_CH4_MaxGate_unet_{year}_005deg_ynorm.tif": max_gate_map,
     }
     for filename, values in outputs.items():
         save_geotiff(OUTPUT_DIR / filename, values, crs, transform)
@@ -454,26 +470,27 @@ def run_unet():
 
     plot_map(
         base_map,
-        f"Global CH4 Flux - {YEAR} | normalized-Y Base LSTM | {base_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_{YEAR}_005deg_ynorm.png",
+        f"Global CH4 Flux - {year} | normalized-Y Base LSTM | {base_budget:.2f} Tg CH4/yr",
+        OUTPUT_DIR / f"Global_CH4_Map_lstm_{year}_005deg_ynorm.png",
         "Blues_r", vmin, vmax,
     )
     plot_map(
         final_map,
-        f"Global CH4 Flux - {YEAR} | Base + Residual U-Net | {final_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_alphaearth_unet_{YEAR}_005deg_ynorm.png",
+        f"Global CH4 Flux - {year} | Base + Residual U-Net ({ae_label}) | "
+        f"{final_budget:.2f} Tg CH4/yr",
+        OUTPUT_DIR / f"Global_CH4_Map_lstm_alphaearth_unet_{year}_005deg_ynorm.png",
         "Blues_r", vmin, vmax,
     )
     plot_map(
         residual_map,
-        f"Global annual residual - {YEAR} | U-Net - Base",
-        OUTPUT_DIR / f"Global_CH4_Residual_unet_{YEAR}_005deg_ynorm.png",
+        f"Global annual residual - {year} | U-Net - Base ({ae_label})",
+        OUTPUT_DIR / f"Global_CH4_Residual_unet_{year}_005deg_ynorm.png",
         "RdBu_r", -residual_limit, residual_limit,
     )
     plot_map(
         gate_map,
-        f"Global annual mean gate - {YEAR}",
-        OUTPUT_DIR / f"Global_CH4_Gate_unet_{YEAR}_005deg_ynorm.png",
+        f"Global annual mean gate - {year} ({ae_label})",
+        OUTPUT_DIR / f"Global_CH4_Gate_unet_{year}_005deg_ynorm.png",
         "viridis", 0, 1, "Mean gate (0-1)",
     )
 
@@ -502,7 +519,31 @@ def run_unet():
         f"monthly_max={np.max(max_gate_map[valid]):.6f}"
     )
     print(f"U-Net maps saved in {OUTPUT_DIR}")
+    return {
+        "year": year,
+        "alphaearth_source": ae_label,
+        "valid_cells": int(valid.sum()),
+        "base_budget_tg": base_budget,
+        "final_budget_tg": final_budget,
+        "budget_difference_tg": final_budget - base_budget,
+        "residual_abs_mean": absolute_residual.mean(),
+        "residual_abs_p95": np.percentile(absolute_residual, 95),
+        "residual_abs_p99": np.percentile(absolute_residual, 99),
+        "residual_abs_max": absolute_residual.max(),
+        "gate_mean": gate_map[valid].mean(),
+        "gate_p99": np.percentile(gate_map[valid], 99),
+        "gate_monthly_max": np.max(max_gate_map[valid]),
+    }
 
 
 if __name__ == "__main__":
-    run_unet()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
+    args = parser.parse_args()
+    summaries = [run_unet(year) for year in args.years]
+    summary_path = OUTPUT_DIR / f"global_unet_{min(args.years)}-{max(args.years)}_summary.csv"
+    with open(summary_path, "w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=summaries[0])
+        writer.writeheader()
+        writer.writerows(summaries)
+    print(f"Summary saved to {summary_path}")

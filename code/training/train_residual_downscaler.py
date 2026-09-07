@@ -10,13 +10,26 @@ from rasterio.windows import Window
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from alpha_earth import Base_LSTM
 from config import Config
 
 
 ROOT = Path(__file__).resolve().parents[2]
+AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
+STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
+TRAIN_YEARS = [1984, *range(1987, 2024)]
+HISTORY_CHECKPOINT = (
+    "../model_save/residual_unet/"
+    "residual_downscaler_005deg_history_static_ae_ynorm.pth"
+)
+
+
+def alphaearth_path(year):
+    if year < 2017:
+        return STATIC_AE
+    return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
 class ConvBlock(nn.Module):
@@ -111,10 +124,7 @@ class ResidualTileDataset(Dataset):
         self.year = year
         self.tile_size = tile_size
         self.data_dir = ROOT / "data_processed/residual_005deg"
-        self.alphaearth_path = (
-            ROOT / "Dataset/AlphaEarthEmbedding"
-            / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
-        )
+        self.alphaearth_path = alphaearth_path(year)
         self.coarse = np.load(
             self.data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r"
         )
@@ -281,8 +291,8 @@ def train_residual_downscaler(
     config,
     train_loader,
     epochs,
-    learning_rate=1e-4,
-    checkpoint_path="../model_save/residual_unet/residual_downscaler_005deg_ynorm.pth",
+    learning_rate=3e-5,
+    checkpoint_path=HISTORY_CHECKPOINT,
 ):
     """Train annual tiles after reshaping time into the 2D U-Net batch."""
     device = config.device
@@ -294,6 +304,11 @@ def train_residual_downscaler(
         depth=config.residual_depth,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    checkpoint = Path(checkpoint_path)
+    if not checkpoint.is_absolute():
+        checkpoint = Path(__file__).resolve().parent / checkpoint
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    best_loss = float("inf")
 
     for epoch in range(epochs):
         model.train()
@@ -335,6 +350,7 @@ def train_residual_downscaler(
             )
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
             totals["total"] += loss.item()
@@ -347,29 +363,29 @@ def train_residual_downscaler(
         message = f"epoch {epoch + 1}/{epochs} {message}"
         print(message)
         logging.info(message)
+        epoch_loss = totals["total"] / len(train_loader)
+        if epoch_loss < best_loss:
+            best_loss = epoch_loss
+            torch.save(model.state_dict(), checkpoint)
 
-    checkpoint = Path(checkpoint_path)
-    if not checkpoint.is_absolute():
-        checkpoint = Path(__file__).resolve().parent / checkpoint
-    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), checkpoint)
-    logging.info("saved checkpoint: %s", checkpoint)
+    logging.info("saved best checkpoint: %s (loss %.6f)", checkpoint, best_loss)
     return model
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--year", type=int, default=2020)
+    parser.add_argument("--years", type=int, nargs="+", default=TRAIN_YEARS)
     parser.add_argument("--tile-size", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--epoch", type=int, default=80)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=3e-5)
     args = parser.parse_args()
 
     log_dir = Path(__file__).resolve().parent / "log"
     log_dir.mkdir(exist_ok=True)
+    year_label = f"{min(args.years)}-{max(args.years)}"
     logging.basicConfig(
-        filename=log_dir / f"residual_unet_{args.year}_ynorm.log",
+        filename=log_dir / f"residual_unet_{year_label}_ynorm.log",
         filemode="a",
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
@@ -377,10 +393,19 @@ def main():
 
     config = Config(batch_size=args.batch_size)
     logging.info(
-        "start year=%s tile_size=%s batch_size=%s epochs=%s lr=%s residual=raw*gate",
-        args.year, args.tile_size, args.batch_size, args.epoch, args.lr,
+        "start years=%s tile_size=%s batch_size=%s epochs=%s lr=%s "
+        "residual=raw*gate static_ae_before_2017=%s",
+        args.years, args.tile_size, args.batch_size, args.epoch, args.lr,
+        STATIC_AE,
     )
-    dataset = ResidualTileDataset(args.year, args.tile_size)
+    yearly_datasets = [
+        ResidualTileDataset(year, args.tile_size) for year in args.years
+    ]
+    dataset = ConcatDataset(yearly_datasets)
+    print(
+        f"Joint training years {args.years}: "
+        f"{[len(year_dataset) for year_dataset in yearly_datasets]} tiles"
+    )
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
     train_residual_downscaler(config, loader, args.epoch, args.lr)
 
