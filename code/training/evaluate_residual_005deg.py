@@ -18,10 +18,11 @@ from train_residual_downscaler import (
 
 
 @torch.inference_mode()
-def evaluate_year(year, base_model, unet, device):
+def evaluate_year(year, base_model, unet, device, dataset=None, check_global=True):
     """Sample monthly ``[12,1,H,W]`` predictions at original chamber locations."""
-    dataset = ResidualTileDataset(year, tile_size=256)
-    chamber = np.load(dataset.data_dir / f"chamber_{year}.npz")
+    dataset = ResidualTileDataset(year, tile_size=256) if dataset is None else dataset
+    with np.load(dataset.data_dir / f"chamber_{year}.npz") as source:
+        chamber = {key: source[key][dataset.site_indices] for key in source.files}
     predictions = np.full((len(dataset.site_rows), 12, 2), np.nan, np.float32)
     valid_sites = np.zeros(len(dataset.site_rows), dtype=bool)
     annual_checks = []
@@ -54,7 +55,7 @@ def evaluate_year(year, base_model, unet, device):
         predictions[inside, :, 1] = final[:, rows, cols].T
         valid_sites[inside] = item["valid"].numpy()[rows, cols]
 
-        if annual_path.exists():
+        if check_global and annual_path.exists():
             with rasterio.open(annual_path) as source:
                 saved = source.read(1, window=Window(col0, row0, width, height))
             difference = np.abs(final[:, rows, cols].mean(axis=0) - saved[rows, cols])
@@ -62,7 +63,7 @@ def evaluate_year(year, base_model, unet, device):
 
     sites, months = np.where(np.isfinite(chamber["labels"]))
     result = pd.DataFrame({
-        "year": year, "site_year_index": sites, "month": months + 1,
+        "year": year, "site_year_index": dataset.site_indices[sites], "month": months + 1,
         "latitude": chamber["latitude"][sites], "longitude": chamber["longitude"][sites],
         "row": chamber["row"][sites], "col": chamber["col"][sites],
         "observed": chamber["labels"][sites, months],

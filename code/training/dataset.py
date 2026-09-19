@@ -736,6 +736,7 @@ class ChamberAllDataset(Dataset):
             
             train_sites = set(np.array(unique_sites)[train_ids])
             test_sites = set(np.array(unique_sites)[test_ids])
+            self.spatial_sites = train_sites if mode == 'train' else test_sites
             assert len(train_sites & test_sites) == 0, "DATA LEAKAGE: overlapping sites!"
 
             print(f"Spatial split (seed={random_seed}): fold {fold+1}/5, "

@@ -1,4 +1,4 @@
-"""Build 2020 drivers and chamber locations on the AlphaEarth 0.05° grid."""
+"""Build yearly drivers and chamber locations on the AlphaEarth 0.05° grid."""
 
 import argparse
 from pathlib import Path
@@ -22,6 +22,13 @@ STATIC = [
 ]
 CLIMATE = ["PREC", "SOLR", "TAIR", "VAPR"]
 DRIVER_NAMES = STATIC + ["CH4", "CO2"] + CLIMATE + ["SM"]
+STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
+
+
+def alphaearth_path(year):
+    if year < 2017:
+        return STATIC_AE
+    return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
 def load_array(path, variable):
@@ -49,16 +56,17 @@ def chamber_data():
     return x, y, split
 
 
-def write_chamber_and_stats(year, vrt_path):
-    x, y, split = chamber_data()
+def write_chamber(year, vrt_path, x, y, split):
     years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
     keep = years == year
 
     with rasterio.open(vrt_path) as source:
-        rows, cols = zip(*[
+        locations = [
             source.index(float(lon), float(lat))
             for lat, lon in x[keep, 0, 1:3]
-        ])
+        ]
+    rows = [row for row, _ in locations]
+    cols = [col for _, col in locations]
 
     np.savez(
         OUTPUT_DIR / f"chamber_{year}.npz",
@@ -69,6 +77,9 @@ def write_chamber_and_stats(year, vrt_path):
         labels=y[keep],
         split=split[keep],
     )
+
+
+def write_stats(x, y):
     x_for_stats = x.astype(np.float32)
     np.savez(
         OUTPUT_DIR / "normalization_all.npz",
@@ -78,7 +89,6 @@ def write_chamber_and_stats(year, vrt_path):
         y_std=np.nanstd(y, axis=0),
         driver_names=np.asarray(DRIVER_NAMES),
     )
-    print(f"Saved {keep.sum()} chamber site-years for {year}")
 
 
 def write_drivers(year):
@@ -86,11 +96,14 @@ def write_drivers(year):
         [load_array(DRIVER_DIR / f"{name}.nc", name) for name in STATIC],
         axis=-1,
     )
+    climate_files = []
+    for name in CLIMATE:
+        path = DRIVER_DIR / f"monthly_ERA5_{name}_{year}.nc"
+        if not path.exists():
+            path = DRIVER_DIR / f"monthly_ecmwf_{name}_{year}.nc"
+        climate_files.append(path)
     climate = np.stack(
-        [
-            load_array(DRIVER_DIR / f"monthly_ERA5_{name}_{year}.nc", name)
-            for name in CLIMATE
-        ],
+        [load_array(path, name) for path, name in zip(climate_files, CLIMATE)],
         axis=-1,
     )
     with xr.open_dataset(DRIVER_DIR / "ERA5_monthly_SM_layer1_1979_2025.nc") as dataset:
@@ -123,13 +136,17 @@ def write_drivers(year):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--year", type=int, default=2020)
+    parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
     args = parser.parse_args()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    vrt = AE_DIR / f"AlphaEarth_64D_{args.year}_0p05deg_mean.vrt"
-    write_chamber_and_stats(args.year, vrt)
-    write_drivers(args.year)
+    x, y, split = chamber_data()
+    write_stats(x, y)
+    for year in args.years:
+        write_chamber(year, alphaearth_path(year), x, y, split)
+        write_drivers(year)
+        sample_years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
+        print(f"Saved {(sample_years == year).sum()} chamber site-years for {year}")
     print(f"Saved residual-downscaling data in {OUTPUT_DIR}")
 
 

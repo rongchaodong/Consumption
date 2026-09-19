@@ -11,3 +11,4 @@ logs/
 xlstm/
 .vscode/
 *.png
+extrapolation_maps/

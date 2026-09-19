@@ -1,6 +1,7 @@
 """Plot chamber, Base, and residual U-Net predictions inside selected 0.5° cells."""
 
 import argparse
+import calendar
 import csv
 from pathlib import Path
 
@@ -20,6 +21,8 @@ from train_residual_downscaler import (
     ResidualTileDataset,
     ResidualUNetDownscaler,
     base_lstm_for_tiles,
+    alphaearth_path,
+    HISTORY_CHECKPOINT,
 )
 
 
@@ -28,7 +31,17 @@ DATA_DIR = ROOT / "data_processed/residual_005deg"
 AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 
 CASES = [
+    {"name": "Kilpisjarvi", "year": 2018, "month": 7, "parent_row": 318, "parent_col": 402},
+    {"name": "Pallas", "year": 2019, "month": 7, "parent_row": 316, "parent_col": 408},
+    {"name": "Pallas", "year": 2020, "month": 7, "parent_row": 316, "parent_col": 408},
     {"name": "Norway", "year": 2021, "month": 7, "parent_row": 300, "parent_col": 381},
+    {"name": "Norway", "year": 2022, "month": 7, "parent_row": 300, "parent_col": 381},
+    # Japanese cells chosen by station count, not prediction improvement.
+    {"name": "Japan_35N_137p5E", "year": 2003, "month": 7, "parent_row": 250, "parent_col": 635},
+    {"name": "Japan_43N_142E", "year": 2003, "month": 7, "parent_row": 266, "parent_col": 644},
+    {"name": "Japan_35N_137p5E", "year": 2004, "month": 7, "parent_row": 250, "parent_col": 635},
+    {"name": "Japan_43N_142E", "year": 2004, "month": 7, "parent_row": 266, "parent_col": 644},
+    {"name": "Japan_35p5N_139E", "year": 2013, "month": 7, "parent_row": 251, "parent_col": 638},
 ]
 PLATE_CARREE = ccrs.PlateCarree()
 
@@ -64,13 +77,15 @@ def load_models(config, checkpoint):
 def predict_case(case, config, base_model, unet):
     dataset = ResidualTileDataset(case["year"], tile_size=256)
     target_id = case["parent_row"] * 720 + case["parent_col"]
-
-    for index, origin in enumerate(dataset.origins):
-        item = dataset[index]
-        parent_mask = item["parent_id"].numpy() == target_id
-        observed = item["label_count"].numpy()[:, parent_mask].sum()
-        if observed:
-            break
+    selected = np.flatnonzero(
+        (parent_ids(dataset.site_rows, dataset.site_cols) == target_id)
+        & np.isfinite(dataset.site_labels[:, case["month"] - 1])
+    )
+    row, col = dataset.site_rows[selected[0]], dataset.site_cols[selected[0]]
+    origin = (min(int(row) // 256 * 256, 3600 - 256),
+              min(int(col) // 256 * 256, 7200 - 256))
+    item = dataset[dataset.origins.index(origin)]
+    parent_mask = item["parent_id"].numpy() == target_id
 
     drivers = item["drivers"][None].to(config.device)
     alphaearth = item["alphaearth"][None].to(config.device)
@@ -172,17 +187,22 @@ def add_grid(axis, extent, target_extent):
     axis.set_ylabel("Latitude")
 
 
+def parent_ids(rows, cols):
+    """Match the coarse-parent assignment of the 0.05° driver grid."""
+    lat = 90.0 - (rows + 0.5) * 0.05
+    lon = -180.0 + (cols + 0.5) * 0.05
+    return np.rint((lat + 90) * 2).astype(int) * 720 + np.rint((lon + 180) * 2).astype(int)
+
+
 def observed_samples(case):
     chamber = np.load(DATA_DIR / f"chamber_{case['year']}.npz")
     labels = chamber["labels"][:, case["month"] - 1]
-    parent_rows = np.rint((chamber["latitude"] + 90.0) * 2.0).astype(int)
-    parent_cols = np.rint((chamber["longitude"] + 180.0) * 2.0).astype(int)
     keep = (
-        (parent_rows == case["parent_row"])
-        & (parent_cols == case["parent_col"])
+        (parent_ids(chamber["row"], chamber["col"]) == case["parent_row"] * 720 + case["parent_col"])
         & np.isfinite(labels)
     )
-    return chamber["longitude"][keep], chamber["latitude"][keep], labels[keep]
+    return (chamber["longitude"][keep], chamber["latitude"][keep], labels[keep],
+            chamber["row"][keep], chamber["col"][keep])
 
 
 def write_detail_rows(case, output, crop, extent, rows):
@@ -229,7 +249,7 @@ def plot_case(case, output, crop, extent, output_dir, basemap):
     chamber[crop["counts"][month] == 0] = np.nan
     base = crop["base"][month].copy()
     final = crop["final"][month].copy()
-    sample_lon, sample_lat, sample_flux = observed_samples(case)
+    sample_lon, sample_lat, sample_flux, sample_rows, sample_cols = observed_samples(case)
     valid = crop["valid"]
     for values in (base, final):
         values[~valid] = np.nan
@@ -273,24 +293,28 @@ def plot_case(case, output, crop, extent, output_dir, basemap):
     for axis in axes:
         add_grid(axis, extent, target_extent)
 
-    sample_cols = np.floor((sample_lon - left) / cell_width).astype(int)
-    sample_rows = np.floor((top - sample_lat) / cell_height).astype(int)
-    sample_cols = np.clip(sample_cols, 0, base.shape[1] - 1)
-    sample_rows = np.clip(sample_rows, 0, base.shape[0] - 1)
+    # Use saved raster indices, exactly as in training and global evaluation.
+    sample_rows = sample_rows - output["origin"][0] - crop["local_window"][0]
+    sample_cols = sample_cols - output["origin"][1] - crop["local_window"][2]
     values_at_samples = [
         sample_flux,
         base[sample_rows, sample_cols],
         final[sample_rows, sample_cols],
     ]
+    used = np.isfinite(values_at_samples).all(axis=0)
+    rmses = [float(np.sqrt(np.mean((values[used].astype(float) - sample_flux[used]) ** 2)))
+             for values in values_at_samples[1:]]
+    for axis, name, rmse in zip(axes[1:], ("Base LSTM", "U-Net"), rmses):
+        axis.set_title(f"{name}\nRMSE: {rmse:.4f} (n={used.sum()})")
     label_offsets = [(8, 24), (8, 8), (8, -8), (8, -24)]
     for axis, values in zip(axes, values_at_samples):
         axis.scatter(
             sample_lon, sample_lat, color="red", s=10,
             edgecolors="none", transform=PLATE_CARREE, zorder=5,
         )
-        for lon, lat, value, offset in zip(
-            sample_lon, sample_lat, values, label_offsets
-        ):
+        labelled = zip(sample_lon, sample_lat, values) if len(sample_flux) <= 12 else []
+        for index, (lon, lat, value) in enumerate(labelled):
+            offset = label_offsets[index % len(label_offsets)]
             axis.annotate(
                 f"{value:.2f}", xy=(lon, lat), xytext=offset,
                 xycoords=PLATE_CARREE._as_mpl_transform(axis),
@@ -320,15 +344,16 @@ def plot_case(case, output, crop, extent, output_dir, basemap):
     )
     flux_bar.set_label(r"CH$_4$ flux (mg m$^{-2}$ day$^{-1}$)")
     figure.suptitle(
-        f"{case['name']} {case['year']} — July — local comparison\n"
+        f"{case['name'].replace('_', ' ')} {case['year']} — {calendar.month_name[case['month']]} — local comparison\n"
         "Red box: selected 0.5° cell; white lines: 0.05° grid; "
-        "numbers show flux at each red chamber location",
-        fontsize=14,
+        "red points: chambers\n"
+        "RMSE: individual chamber observations in the displayed month; all-data fit (not held-out)",
+        fontsize=12,
     )
-    filename = f"{case['name'].lower()}_{case['year']}_july_local_diagnostic.png"
+    filename = f"{case['name'].lower()}_{case['year']}_{calendar.month_name[case['month']].lower()}_local_diagnostic.png"
     figure.savefig(output_dir / filename, dpi=300, bbox_inches="tight")
     plt.close(figure)
-    return [
+    samples = [
         {
             "case": case["name"],
             "year": case["year"],
@@ -336,10 +361,16 @@ def plot_case(case, output, crop, extent, output_dir, basemap):
             "latitude": float(lat),
             "longitude": float(lon),
             "flux": float(flux),
+            "base": float(values_at_samples[1][index]),
+            "unet": float(values_at_samples[2][index]),
+            "used": bool(used[index]),
             "label": f"{lat:.6f}, {lon:.6f}: {flux:.4f}",
         }
-        for lon, lat, flux in zip(sample_lon, sample_lat, sample_flux)
+        for index, (lon, lat, flux) in enumerate(zip(sample_lon, sample_lat, sample_flux))
     ]
+    return samples, {"case": case["name"], "year": case["year"], "month": case["month"],
+                     "n_chambers": len(sample_flux), "n_used": int(used.sum()),
+                     "base_rmse": rmses[0], "unet_rmse": rmses[1]}
 
 
 def correlation(x, y):
@@ -396,7 +427,7 @@ def main():
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=ROOT / "code/model_save/residual_unet/residual_downscaler_005deg_ynorm.pth",
+        default=(Path(__file__).resolve().parent / HISTORY_CHECKPOINT).resolve(),
     )
     parser.add_argument(
         "--output-dir",
@@ -407,6 +438,9 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     config = Config(batch_size=1)
+    torch.set_num_threads(4)
+    print(f"U-Net checkpoint: {args.checkpoint}", flush=True)
+    print("All-data fit; pre-2017 AE = 2017–2025 mean; RMSE in physical flux units", flush=True)
     base_model, unet = load_models(config, args.checkpoint)
     basemap = OpenStreetMap(
         user_agent="uptake-soil-research-map/1.0",
@@ -414,6 +448,7 @@ def main():
     )
     detail_rows = []
     sample_rows = []
+    plot_metrics = []
 
     for case in CASES:
         output = predict_case(case, config, base_model, unet)
@@ -425,7 +460,7 @@ def main():
             output["origin"][1] + local_col0,
             output["origin"][1] + local_col1,
         )
-        vrt = AE_DIR / f"AlphaEarth_64D_{case['year']}_0p05deg_mean.vrt"
+        vrt = alphaearth_path(case["year"])
         with rasterio.open(vrt) as source:
             window = Window(
                 global_window[2], global_window[0],
@@ -435,14 +470,15 @@ def main():
             left, bottom, right, top = bounds(window, source.transform)
         extent = (left, right, bottom, top)
         write_detail_rows(case, output, crop, extent, detail_rows)
-        sample_rows.extend(
-            plot_case(case, output, crop, extent, args.output_dir, basemap)
-        )
-        print(f"Plotted {case['name']} {case['year']}")
+        samples, metrics = plot_case(case, output, crop, extent, args.output_dir, basemap)
+        sample_rows.extend(samples)
+        plot_metrics.append(metrics)
+        print(f"Plotted {case['name']} {case['year']}: {metrics}", flush=True)
 
     write_csv(args.output_dir / "local_diagnostic_pixel_summary.csv", detail_rows)
     write_csv(args.output_dir / "local_diagnostic_case_summary.csv", summarize(detail_rows))
     write_csv(args.output_dir / "local_diagnostic_samples.csv", sample_rows)
+    write_csv(args.output_dir / "local_diagnostic_plot_metrics.csv", plot_metrics)
     print(f"Saved local diagnostics in {args.output_dir}")
 
 

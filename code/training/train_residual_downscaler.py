@@ -120,7 +120,7 @@ class ResidualUNetDownscaler(nn.Module):
 class ResidualTileDataset(Dataset):
     """Return annual 0.05° tiles aligned to the AlphaEarth VRT."""
 
-    def __init__(self, year=2020, tile_size=256):
+    def __init__(self, year=2020, tile_size=256, site_keys=None, normalization=None):
         self.year = year
         self.tile_size = tile_size
         self.data_dir = ROOT / "data_processed/residual_005deg"
@@ -131,16 +131,22 @@ class ResidualTileDataset(Dataset):
         self.soil = np.load(
             self.data_dir / f"soil_moisture_{year}.npy", mmap_mode="r"
         )
-        stats = np.load(self.data_dir / "normalization_all.npz")
+        stats = normalization if normalization is not None else np.load(self.data_dir / "normalization_all.npz")
         self.x_mean = stats["x_mean"].astype(np.float32)
         self.x_std = stats["x_std"].astype(np.float32)
         self.y_mean = stats["y_mean"].astype(np.float32)
         self.y_std = stats["y_std"].astype(np.float32)
 
         chamber = np.load(self.data_dir / f"chamber_{year}.npz")
-        self.site_rows = chamber["row"]
-        self.site_cols = chamber["col"]
-        self.site_labels = chamber["labels"].astype(np.float32)
+        self.site_indices = np.arange(len(chamber["row"]))
+        if site_keys is not None:
+            # Filter original station keys before averaging labels in a shared pixel.
+            keep = [f"{lat:.4f}_{lon:.4f}" in site_keys
+                    for lat, lon in zip(chamber["latitude"], chamber["longitude"])]
+            self.site_indices = self.site_indices[np.asarray(keep, dtype=bool)]
+        self.site_rows = chamber["row"][self.site_indices]
+        self.site_cols = chamber["col"][self.site_indices]
+        self.site_labels = chamber["labels"][self.site_indices].astype(np.float32)
         self.site_labels = (self.site_labels - self.y_mean) / self.y_std
 
         origins = {
