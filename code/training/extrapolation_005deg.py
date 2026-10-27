@@ -1,40 +1,34 @@
-"""Stream global inference on the native 0.05-degree AlphaEarth grid."""
+"""Write upland-adjusted monthly methane flux on the native 0.05-degree grid."""
 
 import argparse
-import csv
+import calendar
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-import matplotlib.pyplot as plt
+import netCDF4
 import numpy as np
 import rasterio
 from rasterio.windows import Window
 import torch
-import xarray as xr
 
-from alpha_earth import Base_LSTM, LSTM_AlphaEarth_v3
-from config import Config
+from alpha_earth import Base_LSTM
+from config import Config, BASE_CHECKPOINT, UNET_CHECKPOINT
 from train_residual_downscaler import ResidualUNetDownscaler, base_lstm_for_tiles
+from upland_postprocessing import (
+    UPLAND_PATH, assert_grid_alignment, clamp_mask_year, multiply_upland,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DRIVER_DIR = ROOT / "Dataset/driver"
-VRT = ROOT / "Dataset/AlphaEarthEmbedding/AlphaEarth_64D_2020_0p05deg_mean.vrt"
+HERE = Path(__file__).resolve().parent
+RAW_DIR = HERE / "extrapolation_maps/static_ae_history"
+PRODUCT_DIR = Path("/glade/work/rdong/uptake/product")
+YEARLY_DIR = HERE / "extrapolation_maps/yearly_product"
 AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
-UNET_CHECKPOINT = (
-    ROOT / "code/model_save/residual_unet/"
-    "residual_downscaler_005deg_history_static_ae_ynorm.pth"
-)
-OUTPUT_DIR = Path(__file__).resolve().parent / "extrapolation_maps/static_ae_history"
-YEAR = 2020
-
-STATIC = [
-    "clelev", "Clay", "Sand", "Silt", "cltveg", "Ph", "Bd",
-    "vegetation_type_11", "climatetype", "SOC",
-]
-CLIMATE = ["PREC", "SOLR", "TAIR", "VAPR"]
+FLUX_UNITS = "mg CH4 m-2 day-1"
+PRODUCT_PREFIXES = {"base": "05deg_base", "unet": "005deg_residual"}
 
 
 def alphaearth_path(year):
@@ -43,507 +37,327 @@ def alphaearth_path(year):
     return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
-def load_array(path, variable):
-    with xr.open_dataset(path) as dataset:
-        return dataset[variable].values.astype(np.float32)
-
-
-def load_year_value(path, year):
-    with open(path) as file:
-        values = {int(line.split()[0]): float(line.split()[1]) for line in file}
-    return values[year]
-
-
-def load_inputs():
-    static = np.stack(
-        [load_array(DRIVER_DIR / f"{name}.nc", name) for name in STATIC],
-        axis=-1,
-    )
-    climate = np.stack(
-        [
-            load_array(DRIVER_DIR / f"monthly_ERA5_{name}_{YEAR}.nc", name)
-            for name in CLIMATE
-        ],
-        axis=-1,
-    )
-
-    with xr.open_dataset(DRIVER_DIR / "ERA5_monthly_SM_layer1_1979_2025.nc") as dataset:
-        soil = dataset["swvl1"].sel(valid_time=str(YEAR)).values.astype(np.float32)
-        soil_lat = dataset.indexes["latitude"]
-        soil_lon = dataset.indexes["longitude"]
-
-    stats = np.load(ROOT / "data_processed/residual_005deg/normalization_all.npz")
-    x_mean = stats["x_mean"].astype(np.float32)
-    x_std = stats["x_std"].astype(np.float32)
-    y_mean = stats["y_mean"].astype(np.float32)
-    y_std = stats["y_std"].astype(np.float32)
-
-    valid = np.isfinite(static).all(axis=-1) & np.isfinite(climate).all(axis=(2, 3))
-    return static, climate, soil, soil_lat, soil_lon, valid, x_mean, x_std, y_mean, y_std
-
-
-def load_models(config):
-    base = Base_LSTM(config).to(config.device)
-    base.load_state_dict(torch.load(
-        ROOT / "code/model_save/lstm/chamber_all_baseline_ynorm.pth",
-        map_location=config.device,
-        weights_only=True,
-    ))
-    residual = LSTM_AlphaEarth_v3(config, use_spatial_attn=False).to(config.device)
-    residual.load_state_dict(torch.load(
-        ROOT / "code/model_save/alpha/chamber_all_base_alpha_005deg_residual_ynorm.pth",
-        map_location=config.device,
-        weights_only=True,
-    ))
-    base.eval()
-    residual.eval()
-    return base, residual
-
-
 def save_geotiff(path, values, crs, transform):
+    """Save a single-band map; also used by the local 10 m plotting script."""
     with rasterio.open(
-        path,
-        "w",
-        driver="GTiff",
-        width=values.shape[1],
-        height=values.shape[0],
-        count=1,
-        dtype="float32",
-        crs=crs,
-        transform=transform,
-        nodata=np.nan,
-        tiled=True,
-        blockxsize=256,
-        blockysize=256,
-        compress="deflate",
-        predictor=3,
-        BIGTIFF="IF_SAFER",
+        path, "w", driver="GTiff", width=values.shape[1], height=values.shape[0],
+        count=1, dtype="float32", crs=crs, transform=transform, nodata=np.nan,
+        tiled=True, blockxsize=256, blockysize=256, compress="deflate",
+        predictor=3, BIGTIFF="IF_SAFER",
     ) as output:
         output.write(values, 1)
 
 
-def plot_map(values, title, path, cmap, vmin, vmax, colorbar_label=None):
+def plot_map(values, title, path, vmin, vmax):
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+    import matplotlib.pyplot as plt
+
     figure = plt.figure(figsize=(14, 7))
     axis = plt.axes(projection=ccrs.Robinson())
+    axis.set_global()
     axis.coastlines(resolution="110m", linewidth=0.5)
     axis.add_feature(cfeature.BORDERS, linewidth=0.3, linestyle=":")
     image = axis.imshow(
-        values,
-        origin="upper",
-        extent=(-180, 180, -90, 90),
-        transform=ccrs.PlateCarree(),
-        cmap=cmap,
-        vmin=vmin,
-        vmax=vmax,
-        interpolation="nearest",
-        regrid_shape=2000,
+        values, origin="upper", extent=(-180, 180, -90, 90),
+        transform=ccrs.PlateCarree(), cmap="Blues_r", vmin=vmin, vmax=vmax,
+        interpolation="nearest", regrid_shape=2000,
     )
-    colorbar = plt.colorbar(image, ax=axis, orientation="horizontal", pad=0.05, shrink=0.6)
-    colorbar.set_label(
-        colorbar_label or r"CH$_4$ Flux (mg m$^{-2}$ day$^{-1}$)"
-    )
-    plt.title(title)
-    plt.savefig(path, dpi=300, bbox_inches="tight")
+    colorbar = figure.colorbar(image, ax=axis, orientation="horizontal", pad=0.05, shrink=0.6)
+    colorbar.set_label(r"CH$_4$ Flux (mg m$^{-2}$ day$^{-1}$)")
+    axis.set_title(title)
+    figure.savefig(path, dpi=300, bbox_inches="tight")
     plt.close(figure)
 
 
-def run():
+def product_paths(output_dir, year):
+    return {name: Path(output_dir) / f"{prefix}_{year}.tif"
+            for name, prefix in PRODUCT_PREFIXES.items()}
+
+
+def global_product_grid(source):
+    """Use the original global window, excluding AE's extra southern/eastern edge."""
+    if (source.count != 64 or source.height not in (3600, 3601)
+            or source.width not in (7200, 7201)):
+        raise ValueError("Expected the native 64-band global 0.05-degree AlphaEarth grid")
+    return SimpleNamespace(height=3600, width=7200, shape=(3600, 7200), count=1,
+                           crs=source.crs, transform=source.transform)
+
+
+def open_monthly_product(stack, path, source, year, model, upland_path, ae_path):
+    target = stack.enter_context(rasterio.open(
+        path, "w", driver="GTiff", height=source.height, width=source.width,
+        count=12, dtype="float32", crs=source.crs, transform=source.transform,
+        nodata=np.nan, tiled=True, blockxsize=256, blockysize=256,
+        compress="deflate", predictor=3, BIGTIFF="IF_SAFER",
+    ))
+    label = "Base LSTM" if model == "base" else "Base LSTM + residual U-Net (final flux)"
+    target.update_tags(
+        year=str(year), temporal_resolution="monthly", band_order="January to December",
+        units=FLUX_UNITS, sign_convention="negative denotes uptake; positive denotes emission",
+        model=label, base_checkpoint=str(BASE_CHECKPOINT.resolve()),
+        unet_checkpoint=str(UNET_CHECKPOINT.resolve()) if model == "unet" else "none",
+        alphaearth_source=str(Path(ae_path).resolve()),
+        upland_fraction_source=str(Path(upland_path).resolve()),
+        upland_mask_year=str(clamp_mask_year(year)),
+        postprocessing_formula="monthly_physical_flux * annual_upland_fraction",
+        mask_year_policy="year<2000:2000; 2000-2022:year; year>2022:2022",
+        nan_policy="Preserve invalid predictions; invalid upland fraction gives NaN",
+        grid_alignment="exact coordinates and cell bounds; no resampling",
+        temporal_aggregation="none; each band is a monthly mean daily flux",
+        AREA_OR_POINT="Area",
+    )
+    for month in range(1, 13):
+        target.set_band_description(month, f"{year}-{month:02d} {label} methane flux")
+        target.set_band_unit(month, FLUX_UNITS)
+        target.update_tags(
+            month, month=str(month), time=f"{year}-{month:02d}-01",
+            period_start=f"{year}-{month:02d}-01",
+            period_end=f"{year}-{month:02d}-{calendar.monthrange(year, month)[1]}",
+            units=FLUX_UNITS,
+        )
+    return target
+
+
+def process_monthly_tile(values, fraction, valid):
+    """Apply the same annual upland fraction to all 12 physical-unit months."""
+    if values.shape != (12, *valid.shape) or fraction.shape != valid.shape:
+        raise ValueError("Monthly flux, fraction, and validity shapes differ")
+    values = np.asarray(values, dtype=np.float32).copy()
+    values[:, ~valid] = np.nan
+    result = multiply_upland(values, np.broadcast_to(fraction, values.shape))
+    support = valid & np.isfinite(fraction)
+    if not np.isfinite(result[:, support]).all():
+        raise ValueError("Non-finite model prediction at a valid product pixel")
+    return result
+
+
+def validate_monthly_product(path, year, expected_shape=None, expected_valid=None):
+    """Read every stored block before publishing a completed product."""
+    valid_cells = 0
+    with rasterio.open(path) as source:
+        if (source.count != 12 or source.dtypes != ("float32",) * 12
+                or source.crs.to_epsg() != 4326 or not np.isnan(source.nodata)
+                or source.res != (0.05, 0.05)):
+            raise ValueError(f"Invalid monthly product format: {path}")
+        if expected_shape is not None and source.shape != expected_shape:
+            raise ValueError(f"Unexpected product shape: {path}")
+        if (source.tags().get("year") != str(year)
+                or source.tags().get("units") != FLUX_UNITS):
+            raise ValueError(f"Missing product metadata: {path}")
+        for month in range(1, 13):
+            if source.tags(month).get("time") != f"{year}-{month:02d}-01":
+                raise ValueError(f"Incorrect band chronology: {path}")
+        for _, window in source.block_windows(1):
+            values = source.read(window=window)
+            finite = np.isfinite(values)
+            if np.isinf(values).any() or not np.array_equal(
+                    finite, np.broadcast_to(finite[0], finite.shape)):
+                raise ValueError(f"Inconsistent monthly validity: {path}, {window}")
+            valid_cells += int(finite[0].sum())
+    if expected_valid is not None and valid_cells != expected_valid:
+        raise ValueError(f"Stored support differs: {valid_cells} != {expected_valid}: {path}")
+    print(f"Verified {path.name}: 12 months, {valid_cells:,} valid cells/month", flush=True)
+    return valid_cells
+
+
+def write_yearly_products(year, paths, output_dir):
+    """Optionally derive equal-month annual TIFFs and PNGs from monthly products."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    maps = {}
+    for name, path in paths.items():
+        with rasterio.open(path) as source:
+            values = np.full(source.shape, np.nan, dtype=np.float32)
+            for row in range(0, source.height, 128):
+                window = Window(0, row, source.width, min(128, source.height - row))
+                values[row:row + int(window.height)] = source.read(window=window).mean(axis=0)
+            crs, transform = source.crs, source.transform
+        maps[name] = values
+        target_path = output_dir / f"{PRODUCT_PREFIXES[name]}_{year}_yearly.tif"
+        save_geotiff(target_path, values, crs, transform)
+        with rasterio.open(target_path, "r+") as target:
+            target.update_tags(year=str(year), units=FLUX_UNITS,
+                               temporal_aggregation="arithmetic mean of 12 monthly bands",
+                               monthly_source=str(path.resolve()))
+    finite_values = np.concatenate([a[np.isfinite(a)] for a in maps.values()])
+    vmin, vmax = np.percentile(finite_values, [2, 98])
+    for name, values in maps.items():
+        plot_map(values, f"Global CH4 Flux - {year} | {name} | Upland adjusted annual mean",
+                 output_dir / f"{PRODUCT_PREFIXES[name]}_{year}_yearly.png", vmin, vmax)
+    print(f"Yearly TIFFs and PNGs saved in {output_dir}", flush=True)
+
+
+def tile_starts(size, tile_size):
+    starts = list(range(0, size - tile_size + 1, tile_size))
+    if starts[-1] + tile_size < size:
+        starts.append(size - tile_size)
+    return starts
+
+
+def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
+             yearly=False, yearly_output_dir=YEARLY_DIR, skip_existing=False):
+    output_dir = Path(output_dir)
+    paths = product_paths(output_dir, year)
+    existing = [path for path in paths.values() if path.exists()]
+    if existing:
+        if not skip_existing or len(existing) != len(paths):
+            raise FileExistsError(f"Products already exist for {year}: {existing}")
+        for name, path in paths.items():
+            with rasterio.open(path) as source:
+                tags = source.tags()
+            expected = {"base_checkpoint": str(BASE_CHECKPOINT.resolve())}
+            if name == "unet":
+                expected["unet_checkpoint"] = str(UNET_CHECKPOINT.resolve())
+            if any(tags.get(key) != value for key, value in expected.items()):
+                raise ValueError(
+                    f"Existing product uses different checkpoints: {path}. "
+                    "Use a new --output-dir for the new model pair."
+                )
+            validate_monthly_product(path, year, expected_shape=(3600, 7200))
+        if yearly:
+            write_yearly_products(year, paths, yearly_output_dir)
+        return paths
+
     config = Config()
-    if config.device.type == "cpu":
-        torch.set_num_threads(8)
-    base_model, residual_model = load_models(config)
-    (
-        static, climate, soil, soil_lat, soil_lon, coarse_valid,
-        x_mean, x_std, y_mean, y_std,
-    ) = load_inputs()
-
-    height, width = 3600, 7200
-    latitudes = 90.0 - (np.arange(height) + 0.5) * 0.05
-    longitudes = -180.0 + (np.arange(width) + 0.5) * 0.05
-
-    # Match chamber preprocessing for the 0.5-degree drivers.
-    coarse_rows = np.rint((latitudes + 90.0) * 2.0).astype(int).clip(0, 359)
-    coarse_cols = np.rint((longitudes + 180.0) * 2.0).astype(int).clip(0, 719)
-
-    # Chamber training samples native 0.25-degree ERA5 soil moisture by coordinate.
-    soil_rows = soil_lat.get_indexer(latitudes, method="nearest")
-    soil_lons = np.where(longitudes < 0, longitudes + 360.0, longitudes)
-    soil_cols = soil_lon.get_indexer(soil_lons, method="nearest")
-
-    base_map = np.full((height, width), np.nan, dtype=np.float32)
-    final_map = np.full((height, width), np.nan, dtype=np.float32)
-    delta_map = np.full((height, width), np.nan, dtype=np.float32)
-
-    x_mean = x_mean[None, None, :]
-    x_std = x_std[None, None, :]
-    ch4 = load_year_value(DRIVER_DIR / "ch4-1979-2025.txt", YEAR)
-    co2 = load_year_value(DRIVER_DIR / "kco21979-2025.txt", YEAR)
-
-    tile_height, tile_width, model_batch = 128, 1024, 8192
-    predicted = 0
-    with rasterio.open(VRT) as source, torch.inference_mode():
-        for row_start in range(0, height, tile_height):
-            row_end = min(row_start + tile_height, height)
-            fine_rows = np.arange(row_start, row_end)
-            driver_rows = coarse_rows[fine_rows]
-            sm_rows = soil_rows[fine_rows]
-
-            for col_start in range(0, width, tile_width):
-                col_end = min(col_start + tile_width, width)
-                fine_cols = np.arange(col_start, col_end)
-                driver_cols = coarse_cols[fine_cols]
-                sm_cols = soil_cols[fine_cols]
-                window = Window(col_start, row_start, col_end - col_start, row_end - row_start)
-                alphaearth = source.read(window=window, masked=True).filled(np.nan).astype(np.float32)
-
-                valid = coarse_valid[driver_rows[:, None], driver_cols[None, :]]
-                valid &= np.isfinite(alphaearth).all(axis=0)
-                local_rows, local_cols = np.where(valid)
-                if not len(local_rows):
-                    continue
-
-                global_rows = fine_rows[local_rows]
-                global_cols = fine_cols[local_cols]
-                rows_05 = driver_rows[local_rows]
-                cols_05 = driver_cols[local_cols]
-
-                drivers = np.empty((len(local_rows), 12, 17), dtype=np.float32)
-                drivers[:, :, :10] = static[rows_05, cols_05, None, :]
-                drivers[:, :, 10] = ch4
-                drivers[:, :, 11] = co2
-                drivers[:, :, 12:16] = climate[rows_05, cols_05]
-                drivers[:, :, 16] = soil[:, sm_rows[local_rows], sm_cols[local_cols]].T
-                drivers = (drivers - x_mean) / x_std
-                embeddings = alphaearth[:, local_rows, local_cols].T[:, None, :]
-
-                base_values = np.empty(len(local_rows), dtype=np.float32)
-                delta_values = np.empty(len(local_rows), dtype=np.float32)
-                for start in range(0, len(local_rows), model_batch):
-                    end = min(start + model_batch, len(local_rows))
-                    x_batch = torch.from_numpy(drivers[start:end]).to(config.device)
-                    ae_batch = torch.from_numpy(embeddings[start:end]).to(config.device)
-                    _, base_pred = base_model(x_batch)
-                    _, delta = residual_model(base_pred, ae_batch)
-                    base_physical = base_pred.cpu().numpy() * y_std + y_mean
-                    delta_physical = delta.cpu().numpy() * y_std
-                    base_values[start:end] = base_physical.mean(axis=1)
-                    delta_values[start:end] = delta_physical.mean(axis=1)
-
-                base_map[global_rows, global_cols] = base_values
-                delta_map[global_rows, global_cols] = delta_values
-                final_map[global_rows, global_cols] = base_values + delta_values
-                predicted += len(local_rows)
-
-            print(f"Finished rows {row_start}:{row_end}; predicted {predicted:,} cells")
-
-        crs, transform = source.crs, source.transform
-
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    base_tif = OUTPUT_DIR / f"Global_CH4_Map_lstm_{YEAR}_005deg_ynorm.tif"
-    final_tif = OUTPUT_DIR / f"Global_CH4_Map_lstm_alphaearth_v3_{YEAR}_005deg_ynorm.tif"
-    delta_tif = OUTPUT_DIR / f"Global_CH4_Residual_v3_{YEAR}_005deg_ynorm.tif"
-    save_geotiff(base_tif, base_map, crs, transform)
-    save_geotiff(final_tif, final_map, crs, transform)
-    save_geotiff(delta_tif, delta_map, crs, transform)
-
-    valid = np.isfinite(final_map)
-    scale_values = np.concatenate([base_map[valid], final_map[valid]])
-    vmin, vmax = np.percentile(scale_values, [2, 98])
-    delta_limit = np.percentile(np.abs(delta_map[valid]), 99)
-
-    dlat = dlon = np.deg2rad(0.05)
-    lat_rad = np.deg2rad(latitudes)
-    area = 6371000.0 ** 2 * dlon * (
-        np.sin(lat_rad + dlat / 2) - np.sin(lat_rad - dlat / 2)
-    )
-    base_budget = np.nansum(base_map * area[:, None]) * 365e-15
-    final_budget = np.nansum(final_map * area[:, None]) * 365e-15
-
-    plot_map(
-        base_map,
-        f"Global CH4 Flux - {YEAR} | Base LSTM | {base_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_{YEAR}_005deg_ynorm.png",
-        "Blues_r", vmin, vmax,
-    )
-    plot_map(
-        final_map,
-        f"Global CH4 Flux - {YEAR} | Base + 0.05-degree AlphaEarth Residual | {final_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_alphaearth_v3_{YEAR}_005deg_ynorm.png",
-        "Blues_r", vmin, vmax,
-    )
-    plot_map(
-        delta_map,
-        f"Global CH4 Residual - {YEAR} | Final - Base",
-        OUTPUT_DIR / f"Global_CH4_Residual_v3_{YEAR}_005deg_ynorm.png",
-        "RdBu_r", -delta_limit, delta_limit,
-    )
-
-    absolute_delta = np.abs(delta_map[valid])
-    print(f"Valid 0.05-degree cells: {valid.sum():,}")
-    print(f"Base budget: {base_budget:.4f} Tg CH4/yr")
-    print(f"Final budget: {final_budget:.4f} Tg CH4/yr")
-    print(f"Budget difference: {final_budget - base_budget:.4f} Tg CH4/yr")
-    print(
-        "Annual |residual|: "
-        f"mean={absolute_delta.mean():.6f}, "
-        f"p95={np.percentile(absolute_delta, 95):.6f}, "
-        f"max={absolute_delta.max():.6f} mg m-2 day-1"
-    )
-    print(f"Maps saved in {OUTPUT_DIR}")
-
-
-def run_unet(year):
-    config = Config()
-    if config.device.type == "cpu":
-        torch.set_num_threads(8)
-
+    torch.set_num_threads(8)
+    print(f"Year {year}; device={config.device}; monthly products={output_dir}", flush=True)
     data_dir = ROOT / "data_processed/residual_005deg"
     coarse = np.load(data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r")
     soil = np.load(data_dir / f"soil_moisture_{year}.npy", mmap_mode="r")
-    vrt = alphaearth_path(year)
-    ae_label = "static 2017-2025 mean AE" if year < 2017 else f"annual {year} AE"
-    stats = np.load(data_dir / "normalization_all.npz")
-    x_mean = stats["x_mean"].astype(np.float32)
-    x_std = stats["x_std"].astype(np.float32)
-    y_mean = stats["y_mean"].astype(np.float32)
-    y_std = stats["y_std"].astype(np.float32)
+    ae_path = alphaearth_path(year)
+    with np.load(data_dir / "normalization_all.npz") as stats:
+        x_mean, x_std = [stats[key].astype(np.float32) for key in ("x_mean", "x_std")]
+        y_mean, y_std = [stats[key].astype(np.float32) for key in ("y_mean", "y_std")]
+    if (coarse.shape != (360, 720, 12, 16) or soil.shape != (12, 721, 1440)
+            or y_mean.shape != (12,) or y_std.shape != (12,)):
+        raise ValueError("Unexpected monthly driver or normalization dimensions")
 
     base_model = Base_LSTM(config).to(config.device)
-    base_model.load_state_dict(torch.load(
-        ROOT / "code/model_save/lstm/chamber_all_baseline_ynorm.pth",
-        map_location=config.device,
-        weights_only=True,
-    ))
+    base_model.load_state_dict(torch.load(BASE_CHECKPOINT, map_location=config.device, weights_only=True))
     unet = ResidualUNetDownscaler(
-        config.input_size,
-        config.alphaearth_channels,
-        config.residual_hidden,
-        config.residual_depth,
+        config.input_size, config.alphaearth_channels, config.residual_hidden, config.residual_depth,
     ).to(config.device)
-    unet.load_state_dict(torch.load(
-        UNET_CHECKPOINT,
-        map_location=config.device,
-        weights_only=True,
-    ))
+    unet.load_state_dict(torch.load(UNET_CHECKPOINT, map_location=config.device, weights_only=True))
     base_model.eval()
     unet.eval()
 
-    height, width, tile_size = 3600, 7200, 256
-    row_starts = list(range(0, height - tile_size + 1, tile_size))
-    col_starts = list(range(0, width - tile_size + 1, tile_size))
-    if row_starts[-1] + tile_size < height:
-        row_starts.append(height - tile_size)
-    if col_starts[-1] + tile_size < width:
-        col_starts.append(width - tile_size)
-
-    base_map = np.full((height, width), np.nan, dtype=np.float32)
-    final_map = np.full((height, width), np.nan, dtype=np.float32)
-    residual_map = np.full((height, width), np.nan, dtype=np.float32)
-    gate_map = np.full((height, width), np.nan, dtype=np.float32)
-    max_abs_residual_map = np.full((height, width), np.nan, dtype=np.float32)
-    max_gate_map = np.full((height, width), np.nan, dtype=np.float32)
-
-    processed = 0
-    with rasterio.open(vrt) as source, torch.inference_mode():
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = output_dir.parent / f".{output_dir.name}_staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged = {name: staging_dir / path.name for name, path in paths.items()}
+    mask_year = clamp_mask_year(year)
+    raw_valid_cells = product_valid_cells = 0
+    with ExitStack() as stack:
+        stack.enter_context(rasterio.Env(GDAL_CACHEMAX=256 * 1024**2))
+        source = stack.enter_context(rasterio.open(ae_path))
+        upland = stack.enter_context(netCDF4.Dataset(upland_path))
+        upland.set_auto_mask(False)
+        grid = global_product_grid(source)
+        height, width, tile_size = grid.height, grid.width, 256
+        assert_grid_alignment(grid, upland)
+        mask_index = int(np.flatnonzero(upland["year"][:] == mask_year)[0])
+        targets = {name: open_monthly_product(stack, path, grid, year, name, upland_path, ae_path)
+                   for name, path in staged.items()}
+        y_mean_t = torch.from_numpy(y_mean).to(config.device)[:, None, None]
+        y_std_t = torch.from_numpy(y_std).to(config.device)[:, None, None]
+        row_starts, col_starts = tile_starts(height, tile_size), tile_starts(width, tile_size)
+        stack.enter_context(torch.inference_mode())
         for row_index, row0 in enumerate(row_starts):
-            row_write0 = row0
-            if row_index and row0 < row_starts[row_index - 1] + tile_size:
-                row_write0 = row_starts[row_index - 1] + tile_size
+            row_write0 = max(row0, row_starts[row_index - 1] + tile_size) if row_index else row0
             local_row0 = row_write0 - row0
-
             rows = np.arange(row0, row0 + tile_size)
             lat = 90.0 - (rows + 0.5) * 0.05
             rows_05 = np.rint((lat + 90.0) * 2.0).astype(int).clip(0, 359)
             rows_025 = np.rint((90.0 - lat) / 0.25).astype(int).clip(0, 720)
-
             for col_index, col0 in enumerate(col_starts):
-                col_write0 = col0
-                if col_index and col0 < col_starts[col_index - 1] + tile_size:
-                    col_write0 = col_starts[col_index - 1] + tile_size
+                col_write0 = max(col0, col_starts[col_index - 1] + tile_size) if col_index else col0
                 local_col0 = col_write0 - col0
-
                 cols = np.arange(col0, col0 + tile_size)
                 lon = -180.0 + (cols + 0.5) * 0.05
                 cols_05 = np.rint((lon + 180.0) * 2.0).astype(int).clip(0, 719)
                 cols_025 = np.rint(np.mod(lon, 360.0) / 0.25).astype(int) % 1440
-
                 drivers = np.empty((tile_size, tile_size, 12, 17), dtype=np.float32)
                 drivers[..., :16] = coarse[rows_05[:, None], cols_05[None, :]]
-                drivers[..., 16] = soil[
-                    :, rows_025[:, None], cols_025[None, :]
-                ].transpose(1, 2, 0)
+                drivers[..., 16] = soil[:, rows_025[:, None], cols_025[None, :]].transpose(1, 2, 0)
                 alphaearth = source.read(
-                    window=Window(col0, row0, tile_size, tile_size),
-                    masked=True,
+                    window=Window(col0, row0, tile_size, tile_size), masked=True,
                 ).filled(np.nan).astype(np.float32)
-
-                valid = np.isfinite(drivers).all(axis=(2, 3))
-                valid &= np.isfinite(alphaearth).all(axis=0)
-                write_valid = valid[local_row0:, local_col0:]
-                if not write_valid.any():
+                valid = np.isfinite(drivers).all(axis=(2, 3)) & np.isfinite(alphaearth).all(axis=0)
+                local = np.s_[local_row0:, local_col0:]
+                fraction = upland["upland_fraction"][
+                    mask_index, row0:row0 + tile_size, col0:col0 + tile_size]
+                raw_valid_cells += int(valid[local].sum())
+                support = valid[local] & np.isfinite(fraction[local])
+                if not support.any():
                     continue
-
                 drivers = (drivers - x_mean) / x_std
                 drivers[~np.isfinite(drivers)] = 0
                 drivers[~valid] = 0
                 alphaearth[:, ~valid] = 0
-
-                drivers_t = torch.from_numpy(
-                    drivers.transpose(2, 3, 0, 1).copy()
-                )[None].to(config.device)
+                drivers_t = torch.from_numpy(drivers.transpose(2, 3, 0, 1).copy())[None].to(config.device)
                 alphaearth_t = torch.from_numpy(alphaearth)[None].to(config.device)
-                valid_t = torch.from_numpy(valid)[None].to(config.device)
-
+                valid_t = torch.from_numpy(valid).to(config.device)
                 base = base_lstm_for_tiles(base_model, drivers_t)
                 base_2d = base.reshape(12, 1, tile_size, tile_size)
-                valid_2d = valid_t[:, None, None].expand(-1, 12, 1, -1, -1)
-                valid_2d = valid_2d.reshape(12, 1, tile_size, tile_size)
-                base_2d = base_2d.masked_fill(~valid_2d, 0)
-                drivers_2d = drivers_t.reshape(12, 17, tile_size, tile_size)
-                alphaearth_2d = alphaearth_t.expand(12, -1, -1, -1)
-                final, residual, gate = unet(
-                    base_2d, drivers_2d, alphaearth_2d
+                base_2d = base_2d.masked_fill(~valid_t[None, None], 0)
+                final, _residual, _gate = unet(
+                    base_2d, drivers_t.reshape(12, 17, tile_size, tile_size),
+                    alphaearth_t.expand(12, -1, -1, -1),
                 )
+                monthly = {
+                    "base": (base_2d[:, 0] * y_std_t + y_mean_t).cpu().numpy(),
+                    "unet": (final[:, 0] * y_std_t + y_mean_t).cpu().numpy(),
+                }
+                window = Window(col_write0, row_write0,
+                                tile_size - local_col0, tile_size - local_row0)
+                for name, values in monthly.items():
+                    adjusted = process_monthly_tile(values, fraction, valid)
+                    targets[name].write(adjusted[:, local_row0:, local_col0:], window=window)
+                product_valid_cells += int(support.sum())
+            print(f"{year}: row tile {row_index + 1}/{len(row_starts)}; "
+                  f"raw={raw_valid_cells:,}; processed={product_valid_cells:,} cells/month", flush=True)
 
-                y_mean_t = torch.from_numpy(y_mean).to(config.device)[:, None, None]
-                y_std_t = torch.from_numpy(y_std).to(config.device)[:, None, None]
-                base_physical = base_2d[:, 0] * y_std_t + y_mean_t
-                final_physical = final[:, 0] * y_std_t + y_mean_t
-                residual_physical = residual[:, 0] * y_std_t
-                annual_base = base_physical.mean(dim=0).cpu().numpy()
-                annual_final = final_physical.mean(dim=0).cpu().numpy()
-                annual_residual = residual_physical.mean(dim=0).cpu().numpy()
-                annual_gate = gate[:, 0].mean(dim=0).cpu().numpy()
-                max_abs_residual = residual_physical.abs().amax(dim=0).cpu().numpy()
-                max_gate = gate[:, 0].amax(dim=0).cpu().numpy()
+    for path in staged.values():
+        validate_monthly_product(path, year, expected_shape=(height, width), expected_valid=product_valid_cells)
+    for name, path in staged.items():
+        path.replace(paths[name])
+    print(f"Completed {year}: " + ", ".join(str(path) for path in paths.values()), flush=True)
+    if yearly:
+        write_yearly_products(year, paths, yearly_output_dir)
+    return paths
 
-                global_rows = slice(row_write0, row0 + tile_size)
-                global_cols = slice(col_write0, col0 + tile_size)
-                local_rows = slice(local_row0, tile_size)
-                local_cols = slice(local_col0, tile_size)
-                targets = (
-                    (base_map, annual_base),
-                    (final_map, annual_final),
-                    (residual_map, annual_residual),
-                    (gate_map, annual_gate),
-                    (max_abs_residual_map, max_abs_residual),
-                    (max_gate_map, max_gate),
-                )
-                for output, values in targets:
-                    target = output[global_rows, global_cols]
-                    source_values = values[local_rows, local_cols]
-                    target[write_valid] = source_values[write_valid]
-                processed += int(write_valid.sum())
 
-            print(
-                f"U-Net finished row tile {row_index + 1}/{len(row_starts)}; "
-                f"predicted {processed:,} cells"
-            )
-
-        crs, transform = source.crs, source.transform
-
-    OUTPUT_DIR.mkdir(exist_ok=True)
-    outputs = {
-        f"Global_CH4_Map_lstm_{year}_005deg_ynorm.tif": base_map,
-        f"Global_CH4_Map_lstm_alphaearth_unet_{year}_005deg_ynorm.tif": final_map,
-        f"Global_CH4_Residual_unet_{year}_005deg_ynorm.tif": residual_map,
-        f"Global_CH4_Gate_unet_{year}_005deg_ynorm.tif": gate_map,
-        f"Global_CH4_MaxAbsResidual_unet_{year}_005deg_ynorm.tif": max_abs_residual_map,
-        f"Global_CH4_MaxGate_unet_{year}_005deg_ynorm.tif": max_gate_map,
-    }
-    for filename, values in outputs.items():
-        save_geotiff(OUTPUT_DIR / filename, values, crs, transform)
-
-    valid = np.isfinite(final_map)
-    common_values = np.concatenate([base_map[valid], final_map[valid]])
-    vmin, vmax = np.percentile(common_values, [2, 98])
-    residual_limit = np.percentile(np.abs(residual_map[valid]), 99)
-
-    latitudes = 90.0 - (np.arange(height) + 0.5) * 0.05
-    dlat = dlon = np.deg2rad(0.05)
-    lat_rad = np.deg2rad(latitudes)
-    area = 6371000.0 ** 2 * dlon * (
-        np.sin(lat_rad + dlat / 2) - np.sin(lat_rad - dlat / 2)
-    )
-    base_budget = np.nansum(base_map * area[:, None]) * 365e-15
-    final_budget = np.nansum(final_map * area[:, None]) * 365e-15
-
-    plot_map(
-        base_map,
-        f"Global CH4 Flux - {year} | normalized-Y Base LSTM | {base_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_{year}_005deg_ynorm.png",
-        "Blues_r", vmin, vmax,
-    )
-    plot_map(
-        final_map,
-        f"Global CH4 Flux - {year} | Base + Residual U-Net ({ae_label}) | "
-        f"{final_budget:.2f} Tg CH4/yr",
-        OUTPUT_DIR / f"Global_CH4_Map_lstm_alphaearth_unet_{year}_005deg_ynorm.png",
-        "Blues_r", vmin, vmax,
-    )
-    plot_map(
-        residual_map,
-        f"Global annual residual - {year} | U-Net - Base ({ae_label})",
-        OUTPUT_DIR / f"Global_CH4_Residual_unet_{year}_005deg_ynorm.png",
-        "RdBu_r", -residual_limit, residual_limit,
-    )
-    plot_map(
-        gate_map,
-        f"Global annual mean gate - {year} ({ae_label})",
-        OUTPUT_DIR / f"Global_CH4_Gate_unet_{year}_005deg_ynorm.png",
-        "viridis", 0, 1, "Mean gate (0-1)",
-    )
-
-    absolute_residual = np.abs(residual_map[valid])
-    print(f"Valid 0.05-degree cells: {valid.sum():,}")
-    print(f"Base budget: {base_budget:.4f} Tg CH4/yr")
-    print(f"Final budget: {final_budget:.4f} Tg CH4/yr")
-    print(f"Budget difference: {final_budget - base_budget:.4f} Tg CH4/yr")
-    print(
-        "Annual |residual|: "
-        f"mean={absolute_residual.mean():.6f}, "
-        f"p95={np.percentile(absolute_residual, 95):.6f}, "
-        f"p99={np.percentile(absolute_residual, 99):.6f}, "
-        f"max={absolute_residual.max():.6f}"
-    )
-    print(
-        "Monthly maximum |residual|: "
-        f"p95={np.percentile(max_abs_residual_map[valid], 95):.6f}, "
-        f"p99={np.percentile(max_abs_residual_map[valid], 99):.6f}, "
-        f"max={np.max(max_abs_residual_map[valid]):.6f}"
-    )
-    print(
-        "Gate: "
-        f"mean={gate_map[valid].mean():.6f}, "
-        f"p99={np.percentile(gate_map[valid], 99):.6f}, "
-        f"monthly_max={np.max(max_gate_map[valid]):.6f}"
-    )
-    print(f"U-Net maps saved in {OUTPUT_DIR}")
-    return {
-        "year": year,
-        "alphaearth_source": ae_label,
-        "valid_cells": int(valid.sum()),
-        "base_budget_tg": base_budget,
-        "final_budget_tg": final_budget,
-        "budget_difference_tg": final_budget - base_budget,
-        "residual_abs_mean": absolute_residual.mean(),
-        "residual_abs_p95": np.percentile(absolute_residual, 95),
-        "residual_abs_p99": np.percentile(absolute_residual, 99),
-        "residual_abs_max": absolute_residual.max(),
-        "gate_mean": gate_map[valid].mean(),
-        "gate_p99": np.percentile(gate_map[valid], 99),
-        "gate_monthly_max": np.max(max_gate_map[valid]),
-    }
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
+    parser.add_argument("--output-dir", type=Path, default=PRODUCT_DIR,
+                        help="Directory containing only the completed monthly GeoTIFFs")
+    parser.add_argument("--upland-fraction", type=Path, default=UPLAND_PATH)
+    parser.add_argument("--yearly", action="store_true",
+                        help="Also derive annual mean TIFFs and PNGs from the monthly products")
+    parser.add_argument("--yearly-output-dir", type=Path, default=YEARLY_DIR)
+    parser.add_argument("--skip-existing", action="store_true",
+                        help="Validate and skip years whose two monthly TIFFs already exist")
+    # Retain the explicit legacy annual postprocessing entry point for existing PBS scripts.
+    parser.add_argument("--use-upland-mask", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--postprocess-existing", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--processed-output-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--review-upland", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.postprocess_existing:
+        from upland_postprocessing import PROCESSED_DIR, preflight, postprocess_year
+        output_dir = args.processed_output_dir or PROCESSED_DIR
+        preflight(args.years, args.upland_fraction, RAW_DIR, output_dir)
+        for year in args.years:
+            postprocess_year(year, args.upland_fraction, RAW_DIR, output_dir, review=args.review_upland)
+        return
+    if args.review_upland or args.processed_output_dir is not None:
+        parser.error("--review-upland and --processed-output-dir require --postprocess-existing")
+    for year in args.years:
+        run_unet(year, args.output_dir, args.upland_fraction,
+                 args.yearly, args.yearly_output_dir, args.skip_existing)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
-    args = parser.parse_args()
-    summaries = [run_unet(year) for year in args.years]
-    summary_path = OUTPUT_DIR / f"global_unet_{min(args.years)}-{max(args.years)}_summary.csv"
-    with open(summary_path, "w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=summaries[0])
-        writer.writeheader()
-        writer.writerows(summaries)
-    print(f"Summary saved to {summary_path}")
+    main()

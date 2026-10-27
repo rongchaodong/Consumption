@@ -1,0 +1,25 @@
+#!/bin/bash -l
+#PBS -N processed_png_1979_2025
+#PBS -A UMCP0052
+#PBS -q develop
+#PBS -l select=1:ncpus=4:mem=32gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/plot_processed_png_all_years.log
+
+set -euo pipefail
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
+cd /glade/u/home/rdong/uptake/Consumption/code/training
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+"$python_bin" -u plot_upland_postprocessing.py --annual-years 2020 $(seq 1979 2019) $(seq 2021 2025) --workers 4
+"$python_bin" - <<'PY'
+from pathlib import Path
+from PIL import Image
+base = Path('extrapolation_maps/005deg_processed')
+rasters = sorted(base.glob('Global_CH4_Map_*.tif'))
+assert len(rasters) == 94
+for path in rasters:
+    with Image.open(path.with_suffix('.png')) as image:
+        image.verify()
+print(f'All {len(rasters)} annual PNG previews verified', flush=True)
+PY

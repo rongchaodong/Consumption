@@ -36,10 +36,12 @@ def evaluate_year(year, base_model, unet, device, dataset=None, check_global=Tru
         valid = item["valid"].to(device)
         base = base_lstm_for_tiles(base_model, drivers).reshape(12, 1, height, width)
         base = base.masked_fill(~valid[None, None], 0)
-        final, _, _ = unet(
-            base, drivers[0],
-            item["alphaearth"][None].to(device).expand(12, -1, -1, -1),
-        )
+        final = base
+        if unet is not None:
+            final, _, _ = unet(
+                base, drivers[0],
+                item["alphaearth"][None].to(device).expand(12, -1, -1, -1),
+            )
         mean = torch.as_tensor(dataset.y_mean, device=device)[:, None, None, None]
         std = torch.as_tensor(dataset.y_std, device=device)[:, None, None, None]
         base = (base * std + mean)[:, 0].cpu().numpy()
@@ -55,7 +57,7 @@ def evaluate_year(year, base_model, unet, device, dataset=None, check_global=Tru
         predictions[inside, :, 1] = final[:, rows, cols].T
         valid_sites[inside] = item["valid"].numpy()[rows, cols]
 
-        if check_global and annual_path.exists():
+        if unet is not None and check_global and annual_path.exists():
             with rasterio.open(annual_path) as source:
                 saved = source.read(1, window=Window(col0, row0, width, height))
             difference = np.abs(final[:, rows, cols].mean(axis=0) - saved[rows, cols])
@@ -70,17 +72,21 @@ def evaluate_year(year, base_model, unet, device, dataset=None, check_global=Tru
         "base": predictions[sites, months, 0], "unet": predictions[sites, months, 1],
         "valid_input": valid_sites[sites],
     })
-    result.loc[~result["valid_input"], ["base", "unet"]] = np.nan
-    result["used"] = result["valid_input"] & np.isfinite(result[["base", "unet"]]).all(axis=1)
+    models = ["base", "unet"]
+    if unet is None:
+        result = result.drop(columns="unet")
+        models = ["base"]
+    result.loc[~result["valid_input"], models] = np.nan
+    result["used"] = result["valid_input"] & np.isfinite(result[models]).all(axis=1)
     print(f"{year}: {result['used'].sum()}/{len(result)} chamber-months; {len(dataset)} tiles", flush=True)
     return result, annual_checks
 
 
-def metric_rows(data, period, unit):
+def metric_rows(data, period, unit, models=("base", "unet")):
     """Compute pooled physical-unit RMSE and R² on the same observations."""
     observed = data["observed"].to_numpy(dtype=np.float64)
     rows = []
-    for model in ("base", "unet"):
+    for model in models:
         predicted = data[model].to_numpy(dtype=np.float64)
         rows.append({
             "period": period, "unit": unit, "model": model, "n": len(data),

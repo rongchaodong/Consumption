@@ -1,4 +1,15 @@
+from pathlib import Path
+
 import torch
+
+
+MODEL_DIR = Path(__file__).resolve().parent.parent / "model_save"
+BASE_CHECKPOINT = MODEL_DIR / "lstm/chamber_all_baseline_ynorm_retrain_20261016_seed42.pth"
+REFERENCE_BASE_CHECKPOINT = MODEL_DIR / "lstm/chamber_all_baseline_ynorm.pth"
+UNET_CHECKPOINT = (
+    MODEL_DIR / "residual_unet/residual_downscaler_005deg_history_static_ae_base_seed42_ynorm.pth"
+)
+
 
 class Config:
     def __init__(self, batch_size=128, enc_in=17, n_hidden=64, interpolation=False):
@@ -74,10 +85,24 @@ class Config:
 
         self.num_context_years = 4
 
+        # Accepted all-chamber Base fit; PDP batches are inference batches.
+        self.base_epochs = 80
+        self.base_train_batch_size = 8
+        self.base_lr = 1e-3
+        self.seed = 42
+        self.num_threads = 4
+        self.pdp_batch_size = 64
+        self.pdp_num_grid_points = 50
+
         # Residual U-Net
         self.use_residual_unet = False
-        self.base_lstm_ckpt = '../model_save/lstm/chamber_all_baseline_ynorm.pth'
+        self.base_lstm_ckpt = str(BASE_CHECKPOINT)
+        self.residual_unet_ckpt = str(UNET_CHECKPOINT)
         self.freeze_base_lstm = True
+        self.residual_tile_size = 256
+        self.residual_batch_size = 1
+        self.residual_epochs = 80
+        self.residual_lr = 3e-5
         self.alphaearth_channels = 64
         self.residual_hidden = 64
         self.residual_depth = 3

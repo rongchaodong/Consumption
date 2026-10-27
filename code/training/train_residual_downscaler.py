@@ -1,8 +1,11 @@
 """Residual U-Net training on annual 0.05° AlphaEarth tiles."""
 
 import argparse
+import hashlib
+import json
 import logging
 from pathlib import Path
+import random
 
 import numpy as np
 import rasterio
@@ -13,17 +16,14 @@ import torch.nn.functional as F
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from alpha_earth import Base_LSTM
-from config import Config
+from config import Config, UNET_CHECKPOINT
 
 
 ROOT = Path(__file__).resolve().parents[2]
 AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
 TRAIN_YEARS = [1984, *range(1987, 2024)]
-HISTORY_CHECKPOINT = (
-    "../model_save/residual_unet/"
-    "residual_downscaler_005deg_history_static_ae_ynorm.pth"
-)
+HISTORY_CHECKPOINT = str(UNET_CHECKPOINT)
 
 
 def alphaearth_path(year):
@@ -120,7 +120,8 @@ class ResidualUNetDownscaler(nn.Module):
 class ResidualTileDataset(Dataset):
     """Return annual 0.05° tiles aligned to the AlphaEarth VRT."""
 
-    def __init__(self, year=2020, tile_size=256, site_keys=None, normalization=None):
+    def __init__(self, year=2020, tile_size=256, site_keys=None, normalization=None,
+                 temporal_split=None):
         self.year = year
         self.tile_size = tile_size
         self.data_dir = ROOT / "data_processed/residual_005deg"
@@ -139,11 +140,14 @@ class ResidualTileDataset(Dataset):
 
         chamber = np.load(self.data_dir / f"chamber_{year}.npz")
         self.site_indices = np.arange(len(chamber["row"]))
+        if temporal_split is not None:
+            # Original chamber split: 0 = train, 1 = test; filter before pixel averaging.
+            self.site_indices = self.site_indices[chamber["split"] == temporal_split]
         if site_keys is not None:
             # Filter original station keys before averaging labels in a shared pixel.
             keep = [f"{lat:.4f}_{lon:.4f}" in site_keys
                     for lat, lon in zip(chamber["latitude"], chamber["longitude"])]
-            self.site_indices = self.site_indices[np.asarray(keep, dtype=bool)]
+            self.site_indices = self.site_indices[np.asarray(keep, dtype=bool)[self.site_indices]]
         self.site_rows = chamber["row"][self.site_indices]
         self.site_cols = chamber["col"][self.site_indices]
         self.site_labels = chamber["labels"][self.site_indices].astype(np.float32)
@@ -279,6 +283,45 @@ def load_base_lstm(config):
     return model
 
 
+def check_all_chamber_data(yearly_datasets, base_checkpoint):
+    """Check that selected years contain both original splits and Base scaling."""
+    chamber_dir = ROOT / "data_processed/chamber/all"
+    x_parts = [np.load(chamber_dir / f"{split}_data_x.npy") for split in ("train", "test")]
+    y_parts = [np.load(chamber_dir / f"{split}_data_y.npy").astype(np.float32)
+               for split in ("train", "test")]
+    x, y = np.concatenate(x_parts), np.concatenate(y_parts)
+    years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
+    splits = np.concatenate([np.zeros(len(y_parts[0]), dtype=np.int8),
+                             np.ones(len(y_parts[1]), dtype=np.int8)])
+    selected = np.isin(years, [dataset.year for dataset in yearly_datasets])
+    snapshot = Path(base_checkpoint).with_suffix(".normalization.npz")
+    if snapshot.exists():
+        with np.load(snapshot) as stats:
+            for dataset in yearly_datasets:
+                for key in ("x_mean", "x_std", "y_mean", "y_std"):
+                    np.testing.assert_array_equal(getattr(dataset, key), stats[key])
+    for dataset in yearly_datasets:
+        expected = years == dataset.year
+        with np.load(dataset.data_dir / f"chamber_{dataset.year}.npz") as chamber:
+            np.testing.assert_array_equal(dataset.site_indices, np.arange(expected.sum()))
+            np.testing.assert_array_equal(chamber["labels"], y[expected])
+            np.testing.assert_array_equal(chamber["split"], splits[expected])
+            np.testing.assert_array_equal(chamber["latitude"], x[expected, 0, 1])
+            np.testing.assert_array_equal(chamber["longitude"], x[expected, 0, 2])
+        np.testing.assert_allclose(dataset.site_labels,
+                                   (y[expected] - dataset.y_mean) / dataset.y_std,
+                                   equal_nan=True)
+    return {
+        "mode": "all chambers in selected years; no held-out sites or years",
+        "site_years": int(selected.sum()),
+        "observed_chamber_months": int(np.isfinite(y[selected]).sum()),
+        "original_train_site_years": int(np.sum(selected & (splits == 0))),
+        "original_test_site_years": int(np.sum(selected & (splits == 1))),
+        "normalization": str(ROOT / "data_processed/residual_005deg/normalization_all.npz"),
+        "base_normalization_snapshot": str(snapshot) if snapshot.exists() else None,
+    }
+
+
 @torch.inference_mode()
 def base_lstm_for_tiles(base_lstm, drivers, chunk_size=8192):
     """Convert normalized annual X to normalized-Y Base maps."""
@@ -297,11 +340,13 @@ def train_residual_downscaler(
     config,
     train_loader,
     epochs,
-    learning_rate=3e-5,
-    checkpoint_path=HISTORY_CHECKPOINT,
+    learning_rate=None,
+    checkpoint_path=None,
+    training_metadata=None,
 ):
     """Train annual tiles after reshaping time into the 2D U-Net batch."""
     device = config.device
+    learning_rate = config.residual_lr if learning_rate is None else learning_rate
     base_lstm = load_base_lstm(config)
     model = ResidualUNetDownscaler(
         drivers_channels=config.input_size,
@@ -310,11 +355,22 @@ def train_residual_downscaler(
         depth=config.residual_depth,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    checkpoint = Path(checkpoint_path)
+    checkpoint = Path(config.residual_unet_ckpt if checkpoint_path is None else checkpoint_path)
     if not checkpoint.is_absolute():
         checkpoint = Path(__file__).resolve().parent / checkpoint
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     best_loss = float("inf")
+    base_checkpoint = Path(config.base_lstm_ckpt)
+    if not base_checkpoint.is_absolute():
+        base_checkpoint = Path(__file__).resolve().parent / base_checkpoint
+    metadata = dict(training_metadata or {})
+    metadata.update({
+        "base_checkpoint": str(base_checkpoint.resolve()),
+        "base_checkpoint_sha256": hashlib.sha256(base_checkpoint.read_bytes()).hexdigest(),
+        "epochs": epochs, "batch_size": train_loader.batch_size,
+        "learning_rate": learning_rate, "tiles": len(train_loader.dataset),
+        "selection": "minimum mean training loss", "base_frozen": True,
+    })
 
     for epoch in range(epochs):
         model.train()
@@ -373,31 +429,50 @@ def train_residual_downscaler(
         if epoch_loss < best_loss:
             best_loss = epoch_loss
             torch.save(model.state_dict(), checkpoint)
+            metadata.update(best_epoch=epoch + 1, best_training_loss=best_loss)
+            checkpoint.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
 
     logging.info("saved best checkpoint: %s (loss %.6f)", checkpoint, best_loss)
     return model
 
 
 def main():
+    defaults = Config()
     parser = argparse.ArgumentParser()
     parser.add_argument("--years", type=int, nargs="+", default=TRAIN_YEARS)
-    parser.add_argument("--tile-size", type=int, default=256)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--epoch", type=int, default=80)
-    parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument("--tile-size", type=int, default=defaults.residual_tile_size)
+    parser.add_argument("--batch-size", type=int, default=defaults.residual_batch_size)
+    parser.add_argument("--epoch", type=int, default=defaults.residual_epochs)
+    parser.add_argument("--lr", type=float, default=defaults.residual_lr)
+    parser.add_argument("--base-checkpoint", type=Path, default=Path(defaults.base_lstm_ckpt))
+    parser.add_argument("--checkpoint", type=Path, default=Path(defaults.residual_unet_ckpt))
+    parser.add_argument("--seed", type=int, default=defaults.seed)
+    parser.add_argument("--threads", type=int, default=defaults.num_threads)
+    parser.add_argument("--check-data", action="store_true", help="Check all-chamber coverage and scaling, then exit")
     args = parser.parse_args()
+    args.years = sorted(set(args.years))
+    if min(args.tile_size, args.batch_size, args.epoch, args.threads) < 1 or args.lr <= 0:
+        parser.error("Tile size, batch size, epochs, threads and learning rate must be positive")
 
     log_dir = Path(__file__).resolve().parent / "log"
     log_dir.mkdir(exist_ok=True)
     year_label = f"{min(args.years)}-{max(args.years)}"
     logging.basicConfig(
-        filename=log_dir / f"residual_unet_{year_label}_ynorm.log",
+        filename=log_dir / f"{args.checkpoint.stem}_{year_label}.log",
         filemode="a",
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
     )
 
     config = Config(batch_size=args.batch_size)
+    config.base_lstm_ckpt = str(args.base_checkpoint.resolve())
+    config.residual_unet_ckpt = str(args.checkpoint.resolve())
+    torch.set_num_threads(args.threads)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if config.device.type == "cuda" and not args.check_data:
+        torch.cuda.manual_seed_all(args.seed)
     logging.info(
         "start years=%s tile_size=%s batch_size=%s epochs=%s lr=%s "
         "residual=raw*gate static_ae_before_2017=%s",
@@ -405,15 +480,22 @@ def main():
         STATIC_AE,
     )
     yearly_datasets = [
-        ResidualTileDataset(year, args.tile_size) for year in args.years
+        ResidualTileDataset(year, args.tile_size, site_keys=None, temporal_split=None)
+        for year in args.years
     ]
+    coverage = check_all_chamber_data(yearly_datasets, config.base_lstm_ckpt)
+    print(f"Base checkpoint: {config.base_lstm_ckpt}\nU-Net checkpoint: {config.residual_unet_ckpt}", flush=True)
+    print(json.dumps(coverage, indent=2), flush=True)
+    if args.check_data:
+        return
     dataset = ConcatDataset(yearly_datasets)
     print(
         f"Joint training years {args.years}: "
         f"{[len(year_dataset) for year_dataset in yearly_datasets]} tiles"
     )
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
-    train_residual_downscaler(config, loader, args.epoch, args.lr)
+    train_residual_downscaler(config, loader, args.epoch, args.lr,
+                             training_metadata={**coverage, "years": args.years, "seed": args.seed})
 
 
 if __name__ == "__main__":

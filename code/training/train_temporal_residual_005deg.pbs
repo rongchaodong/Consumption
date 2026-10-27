@@ -1,0 +1,13 @@
+#!/bin/bash -l
+#PBS -N temporal_unet
+#PBS -A UMCP0052
+#PBS -q main
+#PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/temporal_005deg.pbs.log
+
+set -e
+cd /glade/u/home/rdong/uptake/Consumption
+source ../env
+python -u code/training/train_temporal_residual_005deg.py

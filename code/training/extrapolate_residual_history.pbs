@@ -1,0 +1,14 @@
+#!/bin/bash -l
+#PBS -N residual_history_maps
+#PBS -A UMCP0052
+#PBS -q main
+#PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/residual_history_maps.pbs.log
+
+set -e
+cd /glade/u/home/rdong/uptake/Consumption
+source ../env
+
+python -u code/training/extrapolation_005deg.py --years $(seq 1996 2025)

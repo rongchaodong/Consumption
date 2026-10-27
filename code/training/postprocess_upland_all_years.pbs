@@ -1,0 +1,28 @@
+#!/bin/bash -l
+#PBS -N methane_upland_1979_2025
+#PBS -A UMCP0052
+#PBS -q develop
+#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/postprocess_upland_all_years.log
+
+set -euo pipefail
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
+cd /glade/u/home/rdong/uptake/Consumption/code/training
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+"$python_bin" - <<'PY'
+import json
+from pathlib import Path
+base = Path('extrapolation_maps/005deg_processed')
+assert json.loads((base / '2020_review_passed.json').read_text())['passed']
+assert json.loads((base / 'upland_postprocessing_2020.json').read_text())['passed_numerical_checks']
+PY
+years=()
+for year in $(seq 1979 2025); do
+    if [ "$year" != 2020 ]; then
+        years+=("$year")
+    fi
+done
+"$python_bin" -u extrapolation_005deg.py --years "${years[@]}" --use-upland-mask --postprocess-existing
+"$python_bin" -u report_upland_postprocessing.py
