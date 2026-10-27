@@ -1,14 +1,43 @@
-Dataset/
-data_processed/
-log/
-figure/
+# 本地数据、权重和科研产物保留在 Git 外
+/Dataset
+/data_processed/
 model_save/
-*.csv
-__pycache__/
+figure/
 figures/
-checkpoints/
-logs/
-xlstm/
-.vscode/
-*.png
 extrapolation_maps/
+code/training/pdp_plots/
+code/training/case_analysis_plots/
+code/training/drivers_plots/
+code/training/vegetation_type_plots/
+checkpoints/
+xlstm/
+
+# 运行日志；日志目录中的 PBS 源文件仍可跟踪
+log/
+logs/
+!code/training/log/
+code/training/log/*
+!code/training/log/*.pbs
+*.log
+*.out
+*.err
+
+# 缓存及未完成输出
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+*.part
+*.tmp
+.vscode/
+
+# 防止散落的模型权重和本地凭据被提交
+*.pth
+*.pt
+*.ckpt
+.env
+.env.*
+google_cookies.txt
+.cdsapirc
+.netrc
+.aws/
