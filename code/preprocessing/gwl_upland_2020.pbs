@@ -1,0 +1,16 @@
+#!/bin/bash -l
+#PBS -N gwl_upland_2020
+#PBS -A UMCP0052
+#PBS -q develop
+#PBS -l select=1:ncpus=16:mem=32gb
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/preprocessing/gwl_upland_2020.log
+
+set -euo pipefail
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cd /glade/u/home/rdong/uptake/Consumption/code/preprocessing
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+"$python_bin" -u gwl_upland_005deg.py process --years 2020 --workers 16
+"$python_bin" -u gwl_upland_005deg.py validate --years 2020
+"$python_bin" -u gwl_upland_005deg.py plot --years 2020

@@ -1,0 +1,22 @@
+#!/bin/bash -l
+#PBS -N gwl_upland_2000_2022
+#PBS -A UMCP0052
+#PBS -q casper@casper-pbs
+#PBS -l select=1:ncpus=16:mem=32gb
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/preprocessing/gwl_upland_all_years.log
+
+set -euo pipefail
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cd /glade/u/home/rdong/uptake/Consumption/code/preprocessing
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+test -f /glade/work/rdong/GWL_FCS30D/upland_005deg/2020_visual_review_passed.json
+for year in $(seq 2000 2022); do
+    if [ "$year" != 2020 ]; then
+        "$python_bin" -u gwl_upland_005deg.py process --years "$year" --workers 16
+        "$python_bin" -u gwl_upland_005deg.py validate --years "$year"
+    fi
+done
+"$python_bin" -u gwl_upland_005deg.py combine --years $(seq 2000 2022)
+"$python_bin" -u gwl_upland_report.py
