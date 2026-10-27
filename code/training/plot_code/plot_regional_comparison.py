@@ -1,0 +1,136 @@
+"""Japan 2004 and Norway 2022: chambers and the FINAL monthly products."""
+import calendar
+
+import cartopy.crs as ccrs
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+import numpy as np
+import rasterio
+from rasterio.windows import Window, bounds
+
+from common import (FLUX_LABEL, read_chambers, cached_basemap, add_sites, flux_cmap,
+                    product_metadata, signature, save_figure, selected_checkpoints)
+
+
+def paired_rmse(observed, *predictions):
+    observed = np.asarray(observed, dtype=np.float64)
+    predictions = [np.asarray(v, dtype=np.float64) for v in predictions]
+    if observed.ndim != 1 or any(v.shape != observed.shape for v in predictions):
+        raise ValueError("RMSE requires matching one-dimensional chamber/prediction arrays")
+    used = np.isfinite(np.stack([observed, *predictions])).all(axis=0)
+    if not used.any():
+        raise ValueError("No common finite chamber/model observations for RMSE")
+    return int(used.sum()), [float(np.sqrt(np.mean((v[used] - observed[used])**2))) for v in predictions]
+
+
+def load_region(config, name, year):
+    # Preserve original case selection, coarse-parent assignment, crop and grid annotations.
+    from plot_local_residual_diagnostics import CASES, parent_ids, crop_parent
+    case = next(c.copy() for c in CASES if c["name"] == name and c["year"] == year)
+    case["month"] = config["month"]
+    samples = read_chambers(config, year, case["month"])
+    target_id = case["parent_row"] * 720 + case["parent_col"]
+    keep = parent_ids(samples["row"], samples["col"]) == target_id
+    samples = {key: value[keep] for key, value in samples.items()}
+    if not len(samples["flux"]):
+        raise ValueError(f"No chamber observations for {name}, {year}, month {case['month']}")
+    origin = (min(int(samples["row"][0]) // 256 * 256, 3600 - 256),
+              min(int(samples["col"][0]) // 256 * 256, 7200 - 256))
+    rows, cols = np.meshgrid(np.arange(origin[0], origin[0] + 256),
+                             np.arange(origin[1], origin[1] + 256), indexing="ij")
+    crop = crop_parent({"parent_mask": parent_ids(rows, cols) == target_id})
+    r0, r1, c0, c1 = crop["local_window"]
+    window = Window(origin[1] + c0, origin[0] + r0, c1 - c0, r1 - r0)
+    outputs, metadata, paths = {}, {}, []
+    grid = None
+    for model in ("base", "residual"):
+        path, tags = product_metadata(config, year, model)
+        with rasterio.open(path) as source:
+            if grid is not None and (source.transform, source.shape, source.crs) != grid:
+                raise ValueError("Regional Base and final monthly grids differ")
+            grid = source.transform, source.shape, source.crs
+            outputs[model] = source.read(case["month"], window=window, masked=True).filled(np.nan)
+            west, south, east, north = bounds(window, source.transform)
+        metadata[model] = tags
+        paths.append(path)
+    for key in ("base_checkpoint", "upland_fraction_source", "upland_mask_year"):
+        if metadata["base"][key] != metadata["residual"][key]:
+            raise ValueError(f"Regional products disagree on {key}")
+    samples["local_row"] = samples["row"] - int(window.row_off)
+    samples["local_col"] = samples["col"] - int(window.col_off)
+    center_lon = case["parent_col"] / 2 - 180
+    center_lat = case["parent_row"] / 2 - 90
+    return {"name": name, "year": year, "case": case, "samples": samples, "outputs": outputs,
+            "extent": (west, east, south, north),
+            "target_extent": (center_lon - 0.25, center_lon + 0.25, center_lat - 0.25, center_lat + 0.25),
+            "metadata": metadata, "sources": signature(paths), "window": list(window.flatten())}
+
+
+def plot_figure(config):
+    plt.rcParams.update({
+        "font.size": 14,
+        "axes.titlesize": 15,
+        "axes.labelsize": 14,
+        "xtick.labelsize": 12,
+        "ytick.labelsize": 12,
+        "legend.fontsize": 13,
+    })
+    from plot_local_residual_diagnostics import add_grid
+    regions = [load_region(config, config["japan_case"], 2004), load_region(config, "Norway", 2022)]
+    fig, axes = plt.subplots(2, 3, figsize=(11.5, 9.2), subplot_kw={"projection": ccrs.PlateCarree()})
+    fig.subplots_adjust(left=0.065, right=0.985, top=0.92, bottom=0.14, wspace=0.12, hspace=0.32)
+    audit = {"month": config["month"], "color_limits": config["regional_limits"], "cases": [],
+             "checkpoints": selected_checkpoints(),
+             "rmse_method": "Individual chamber observations in the displayed month; Base/final share the same finite observations; physical mg CH4 m-2 day-1; all-data fit, not held-out validation",
+             "product": "Stored monthly Base and final U-Net, BOTH already multiplied by annual upland fraction",
+             "observations": "Individual physical-unit chamber measurements retained unchanged; model products are per grid area and chamber footprints need not match that area definition",
+             "basemap": "none" if config["without_basemap"] else "cached OpenStreetMap"}
+    for i, region in enumerate(regions):
+        samples = region["samples"]
+        values_at_sites = [samples["flux"]] + [region["outputs"][key][samples["local_row"], samples["local_col"]]
+                                                     for key in ("base", "residual")]
+        n_used, rmses = paired_rmse(*values_at_sites)
+        titles = [f"Chamber sites (n={len(samples['flux'])})",
+                  f"LSTM × upland fraction\nRMSE = {rmses[0]:.3f} (n={n_used})",
+                  f"U-Net × upland fraction\nRMSE = {rmses[1]:.3f} (n={n_used})"]
+        name = "Japan (43°N, 142°E)" if region["name"] == "Japan_43N_142E" else (
+               "Japan (35°N, 137.5°E)" if region["name"].startswith("Japan") else "Norway (60°N, 10.5°E)")
+        for j, axis in enumerate(axes[i]):
+            axis.set_facecolor("0.92")
+            axis.set_extent(region["extent"], crs=ccrs.PlateCarree())
+            if j == 0:
+                if not config["without_basemap"]:
+                    cached_basemap(axis, config["regional_basemap_cache"], 9)
+            else:
+                key = ("base", "residual")[j - 1]
+                image = axis.imshow(region["outputs"][key], origin="upper", extent=region["extent"],
+                                    transform=ccrs.PlateCarree(), interpolation="nearest", cmap=flux_cmap(),
+                                    vmin=config["regional_limits"][0], vmax=config["regional_limits"][1], rasterized=True)
+            add_grid(axis, region["extent"], region["target_extent"])
+            add_sites(axis, samples, values_at_sites[j])
+            axis.set_title(titles[j], fontsize=15)
+            if j:
+                axis.set_ylabel("")
+            if i == 0:
+                axis.set_xlabel("")
+            axis.tick_params(labelsize=12)
+        axes[i, 0].text(0, 1.18, f"({chr(97 + i)}) {name}, {calendar.month_name[config['month']]} {region['year']}",
+                        transform=axes[i, 0].transAxes, fontsize=16)
+        audit["cases"].append({key: region[key] for key in ("name", "year", "sources", "metadata", "window", "extent")} | {
+            "rmse": {"base": rmses[0], "final": rmses[1], "n_used": n_used, "units": "mg CH4 m-2 day-1"},
+            "n_chambers": len(samples["flux"]), "postprocessed_values_at_chambers": {
+                key: [float(v) if np.isfinite(v) else None for v in vals]
+                for key, vals in zip(("observed", "base", "final"), values_at_sites)}})
+    cax = fig.add_axes([0.34, 0.065, 0.47, 0.019])
+    bar = fig.colorbar(image, cax=cax, orientation="horizontal", extend="both")
+    bar.set_label(FLUX_LABEL, fontsize=14)
+    bar.ax.tick_params(labelsize=12)
+    fig.legend(handles=[Line2D([], [], marker="o", linestyle="none", color="#c62828", markersize=5, label="Chamber site")],
+               loc="lower left", bbox_to_anchor=(0.055, 0.015), frameon=False, fontsize=14)
+    # fig.text(0.985, 0.008, "RMSE: displayed-month chamber observations; all-data fit", ha="right", fontsize=8.5)
+    return save_figure(fig, "regional_comparison_japan_2004_norway_2022", config, audit)
+
+
+if __name__ == "__main__":
+    from plot_figures import single_main
+    single_main("regional")

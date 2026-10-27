@@ -15,7 +15,6 @@ import rasterio
 from rasterio.windows import Window, bounds
 import torch
 
-from alpha_earth import Base_LSTM
 from config import Config
 from train_residual_downscaler import (
     ResidualTileDataset,
@@ -23,6 +22,7 @@ from train_residual_downscaler import (
     base_lstm_for_tiles,
     alphaearth_path,
     HISTORY_CHECKPOINT,
+    load_base_lstm,
 )
 
 
@@ -53,12 +53,7 @@ class OpenStreetMap(OSM):
 
 
 def load_models(config, checkpoint):
-    base = Base_LSTM(config).to(config.device)
-    base.load_state_dict(torch.load(
-        ROOT / "code/model_save/lstm/chamber_all_baseline_ynorm.pth",
-        map_location=config.device,
-        weights_only=True,
-    ))
+    base = load_base_lstm(config)
     unet = ResidualUNetDownscaler(
         config.input_size,
         config.alphaearth_channels,

@@ -1,0 +1,14 @@
+#!/bin/bash -l
+#PBS -N local_history_unet
+#PBS -A UMCP0052
+#PBS -q develop
+#PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l walltime=00:30:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/local_history_diagnostics.pbs.log
+
+set -e
+cd /glade/u/home/rdong/uptake/Consumption
+source ../env
+export MPLBACKEND=Agg
+python -u code/training/plot_local_residual_diagnostics.py

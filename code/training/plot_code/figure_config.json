@@ -1,0 +1,22 @@
+{
+  "output_dir": "../figure",
+  "cache_dir": "../figure/cache",
+  "product_dir": "/glade/derecho/scratch/rdong/tmp/uptake_technical_validation_seed42/monthly_product",
+  "years": [1990, 2009],
+  "global_limits": [-4.0, 1.0],
+  "regional_limits": [-4.0, 1.0],
+  "high_resolution_limits": null,
+  "high_resolution_zero_bar_fraction": 0.08,
+  "tem_path": "../../../Dataset/TEM_ch4_wetland_soilsink_1950_2020_mgm2day.nc4",
+  "memo_path": "../../../Dataset/MeMo_1990-2009_monthly_corrected.nc",
+  "upland_path": "../../../Dataset/GWL_FCS30D/upland_005deg/GWL_FCS30D_upland_fraction_2000_2022_005deg.nc",
+  "gwl_tiles": "/glade/work/rdong/GWL_FCS30D/tiles",
+  "driver_dir": "../../../data_processed/residual_005deg",
+  "native_10m_dir": "../figure/cache/native_10m_seed42",
+  "regional_basemap_cache": "../extrapolation_maps/local_diagnostics/osm_cache",
+  "high_resolution_basemap_cache": "../extrapolation_maps/local_10m/osm_cache",
+  "pdp_curves": "../figure/cache/pdp_seed42/pdp_curves.npz",
+  "japan_case": "Japan_43N_142E",
+  "month": 7,
+  "dpi": 300
+}

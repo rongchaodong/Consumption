@@ -14,7 +14,7 @@ from rasterio.transform import Affine, array_bounds, rowcol
 from rasterio.warp import transform_bounds
 import torch
 
-from config import Config
+from config import Config, UNET_CHECKPOINT
 from extrapolation_005deg import save_geotiff
 from plot_local_residual_diagnostics import OpenStreetMap, load_models
 
@@ -22,10 +22,7 @@ from plot_local_residual_diagnostics import OpenStreetMap, load_models
 ROOT = Path(__file__).resolve().parents[2]
 AE_DIR = ROOT / "Dataset/AlphaEarth_10m_Chamber_Cases"
 DATA_DIR = ROOT / "data_processed/residual_005deg"
-CHECKPOINT = (
-    ROOT / "code/model_save/residual_unet/"
-    "residual_downscaler_005deg_history_static_ae_ynorm.pth"
-)
+CHECKPOINT = UNET_CHECKPOINT
 
 CASES = [
     {
