@@ -1,14 +1,15 @@
 #!/bin/bash -l
-#PBS -N spatial_summary
+#PBS -N spatial_new_data_summary
 #PBS -A UMCP0052
-#PBS -q main
-#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -q develop
+#PBS -l select=1:ncpus=1:mem=4gb
 #PBS -l walltime=00:10:00
 #PBS -j oe
-#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/spatial_005deg_summary.pbs.log
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/spatial_new_data_summary.pbs.log
 
-set -e
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 cd /glade/u/home/rdong/uptake/Consumption
-source ../env
-
-python -u code/training/train_spatial_residual_005deg.py --summarize
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+exec "$python_bin" -B -u code/training/train_spatial_residual_005deg.py \
+    --summarize --output-dir code/model_save/residual_unet/spatial_new_data

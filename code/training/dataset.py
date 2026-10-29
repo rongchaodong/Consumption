@@ -633,56 +633,14 @@ def spatial_kfold_split(n_chamber, n_splits=5, spatial_seed=42):
     return splits
 
 class ChamberAllDataset(Dataset):
-    def __init__(self, config, mode='train', grid_size=3, task_type='temporal', random_seed=42, fold=0, model="lstm", alphaearth="10m"):
+    """Monthly chamber sequences for the Base LSTM, without AlphaEarth inputs."""
+
+    def __init__(self, config, mode='train', task_type='temporal', random_seed=42, fold=0):
         self.config = config
         self.mode = mode
-        self.alphaearth = alphaearth
-        if alphaearth == "005deg":
-            grid_size = 1
-        self.grid_size = grid_size
         self.task_type = task_type
-        n_pixels = grid_size * grid_size
-        self.model = model
-        
         data_dir = '../../data_processed/chamber/all/'
-        
-        # ---- Load pixel-level embeddings ----
-        import pandas as pd
-        alphaearth_file = (
-            '../../Dataset/driver/AlphaEarth_Annual_1x1_005deg_2020.csv'
-            if alphaearth == "005deg"
-            else f'../../Dataset/driver/AlphaEarth_Annual_{grid_size}x{grid_size}_10m.csv'
-        )
-        alphaearth_df = pd.read_csv(alphaearth_file)
-        band_cols = [f'A{i:02d}' for i in range(64)]
-        
-        # (site, year) -> [n_pixels, 64]
-        raw_dict = {}
-        for _, row in alphaearth_df.iterrows():
-            lat_str, lon_str = str(row['Site']).split('_')
-            site_key = f"{float(lat_str):.4f}_{float(lon_str):.4f}"
-            # site_key = _make_site_key(lat_str, lon_str)
-            year_key = int(row['Year'])
-            pixel_idx = int(row['RowIdx']) * grid_size + int(row['ColIdx'])
-            emb = row[band_cols].values.astype(np.float32)
-            
-            key = (site_key, year_key)
-            if key not in raw_dict:
-                raw_dict[key] = np.zeros((n_pixels, 64), dtype=np.float32)
-            raw_dict[key][pixel_idx] = emb
-        
-        self.pixel_emb_dict = raw_dict
-        
-        # Cross-year mean for each site, used as fallback before 2017
-        site_embs = {}
-        for (site, year), arr in self.pixel_emb_dict.items():
-            if site not in site_embs:
-                site_embs[site] = []
-            site_embs[site].append(arr)
-        self.site_mean_emb = {
-            site: np.mean(embs, axis=0) for site, embs in site_embs.items()
-        }
-        
+
         if task_type == 'all':
             x_train = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
             y_train = torch.tensor(np.load(f'{data_dir}train_data_y.npy'), dtype=torch.float32)
@@ -691,7 +649,6 @@ class ChamberAllDataset(Dataset):
             
             self.x_data = torch.cat([x_train, x_test], dim=0)
             self.y_data = torch.cat([y_train, y_test], dim=0)
-            # self.y_data = torch.where(self.y_data <= 0, self.y_data, float('nan'))
         elif task_type == 'temporal':
             if mode == 'train':
                 self.x_data = torch.tensor(np.load(f'{data_dir}train_data_x.npy'), dtype=torch.float32)
@@ -762,114 +719,18 @@ class ChamberAllDataset(Dataset):
             year, _ = time_feature_to_year_month(time_val)
             lat = x_raw[0, 1].item()
             lon = x_raw[0, 2].item()
-            # site_key = _make_site_key(lat, lon)
             site_key = f"{lat:.4f}_{lon:.4f}"
             self.samples.append((site_key, year))
         
-        # Statistics
-        n_exact = n_fallback = n_missing = 0
-        if self.model != "lstm":
-            for site, year in self.samples:
-                # sk = f"{float(site.split('_')[0]):.4f}_{float(site.split('_')[1]):.4f}"
-                sk = site
-                if (sk, year) in self.pixel_emb_dict:
-                    n_exact += 1
-                elif sk in self.site_mean_emb:
-                    n_fallback += 1
-                else:
-                    closest = self._find_closest_site(sk)
-                    if (closest, year) in self.pixel_emb_dict:
-                        n_exact += 1
-                    elif closest in self.site_mean_emb:
-                        n_fallback += 1
-                    else:
-                        n_missing += 1
-
-        print(f"Loaded {mode}: {len(self.x_data)} samples | "
-              f"Exact: {n_exact}, Fallback(mean): {n_fallback}, Missing: {n_missing}")
+        print(f"Loaded {mode}: {len(self.x_data)} samples")
 
     def __len__(self):
         return len(self.y_data)
 
-    def _find_closest_site(self, sk):
-        candidates_lat = [k for k in self.site_mean_emb.keys() if abs(float(k.split('_')[0]) - float(sk.split('_')[0])) < 0.001]
-        candidates_lon = [k for k in self.site_mean_emb.keys() if abs(float(k.split('_')[1]) - float(sk.split('_')[1])) < 0.001]
-        # intersection candidates
-        candidates = set(candidates_lat) & set(candidates_lon)
-        if len(candidates) > 1:
-            # find closest by lat/lon
-            min_dist = float('inf')
-            closest = None
-            for c in candidates:
-                c_lat, c_lon = map(float, c.split('_'))
-                dist = (c_lat - float(sk.split('_')[0]))**2 + (c_lon - float(sk.split('_')[1]))**2
-                if dist < min_dist:
-                    min_dist = dist
-                    closest = c
-            # print(f"  Closest candidate: {closest} | dist: {min_dist}")
-        else:
-            # print(f"  Single candidate: {candidates}")
-            closest = list(candidates)[0]
-        return closest
-
     def __getitem__(self, idx):
-        x_raw = self.x_data[idx]
-        y_raw = self.y_data[idx]
-        
-        time_val = x_raw[0, 0].item()
-        year, _ = time_feature_to_year_month(time_val)
-        lat = x_raw[0, 1].item()
-        lon = x_raw[0, 2].item()
-        site_key = f"{lat:.4f}_{lon:.4f}"
-        
-        n_pixels = self.grid_size * self.grid_size
-        
-        flag = False
-        pixel_embs = np.zeros((n_pixels, 64), dtype=np.float32)
-        all_years_embs = None
-        if self.model != "lstm":
-            if self.alphaearth == "005deg":
-                if site_key not in self.site_mean_emb:
-                    site_key = self._find_closest_site(site_key)
-                pixel_embs = self.site_mean_emb[site_key]
-            elif (site_key, year) in self.pixel_emb_dict:
-                pixel_embs = self.pixel_emb_dict[(site_key, year)]
-            elif site_key in self.site_mean_emb:
-                pixel_embs = self.site_mean_emb[site_key]
-                flag = True
-            else:
-                site_key = self._find_closest_site(site_key)
-                if (site_key, year) in self.pixel_emb_dict:
-                    pixel_embs = self.pixel_emb_dict[(site_key, year)]
-                elif site_key in self.site_mean_emb:
-                    pixel_embs = self.site_mean_emb[site_key]
-                    flag = True
-                else:
-                    raise ValueError(f"No pixel embedding found for site: {site_key}, year: {year}, even after fallback.")
-        
-        if flag:
-            # assemble embs from 2017-2025, shape (8, 9, 64)
-            embs_list = []
-            for y in range(2017, 2025):
-                if (site_key, y) in self.pixel_emb_dict:
-                    embs_list.append(self.pixel_emb_dict[(site_key, y)])
-            
-            all_years_embs = np.stack(embs_list)
-            assert all_years_embs.shape[0] == 8, f"Expected 8 years of embeddings, got {all_years_embs.shape[0]}"
-        else: # dummy with 0s
-            all_years_embs = np.zeros((8, n_pixels, 64), dtype=np.float32)  # shape (8, 9, 64)
-        pixel_embs = torch.tensor(pixel_embs, dtype=torch.float32)  # [9, 64]
-        all_years_embs = torch.tensor(all_years_embs, dtype=torch.float32)  # [8, 9, 64]
-        flag = torch.tensor(flag, dtype=torch.bool)
-        
-        x_normalized = (x_raw - self.mean_vals) / self.std_vals
-        # x_features = np.concatenate([x_normalized[:, 3:-3], x_normalized[:, -1:]], axis=1)
-        x_features = x_normalized[:, 3:]
-
-        y_normalized = (y_raw - self.y_mean) / self.y_std
-        # y_normalized = y_raw
-        
-        return x_features, pixel_embs, all_years_embs, flag, y_normalized
+        x_normalized = (self.x_data[idx] - self.mean_vals) / self.std_vals
+        y_normalized = (self.y_data[idx] - self.y_mean) / self.y_std
+        return x_normalized[:, 3:], y_normalized
 
 
 class HalfDegreeExtrapolation(Dataset):

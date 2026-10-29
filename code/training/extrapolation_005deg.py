@@ -14,7 +14,9 @@ import torch
 
 from alpha_earth import Base_LSTM
 from config import Config, BASE_CHECKPOINT, UNET_CHECKPOINT
-from train_residual_downscaler import ResidualUNetDownscaler, base_lstm_for_tiles
+from train_residual_downscaler import (
+    ResidualUNetDownscaler, base_lstm_for_tiles, sample_driver_tile,
+)
 from upland_postprocessing import (
     UPLAND_PATH, assert_grid_alignment, clamp_mask_year, multiply_upland,
 )
@@ -196,7 +198,7 @@ def tile_starts(size, tile_size):
 
 
 def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
-             yearly=False, yearly_output_dir=YEARLY_DIR, skip_existing=False):
+             yearly=False, yearly_output_dir=YEARLY_DIR, skip_existing=False, data_dir=None):
     output_dir = Path(output_dir)
     paths = product_paths(output_dir, year)
     existing = [path for path in paths.values() if path.exists()]
@@ -222,14 +224,14 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
     config = Config()
     torch.set_num_threads(8)
     print(f"Year {year}; device={config.device}; monthly products={output_dir}", flush=True)
-    data_dir = ROOT / "data_processed/residual_005deg"
+    data_dir = Path(data_dir) if data_dir is not None else ROOT / "data_processed/residual_005deg"
     coarse = np.load(data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r")
     soil = np.load(data_dir / f"soil_moisture_{year}.npy", mmap_mode="r")
     ae_path = alphaearth_path(year)
     with np.load(data_dir / "normalization_all.npz") as stats:
         x_mean, x_std = [stats[key].astype(np.float32) for key in ("x_mean", "x_std")]
         y_mean, y_std = [stats[key].astype(np.float32) for key in ("y_mean", "y_std")]
-    if (coarse.shape != (360, 720, 12, 16) or soil.shape != (12, 721, 1440)
+    if (coarse.shape != (360, 720, 12, 16) or soil.shape not in ((12, 360, 720), (12, 721, 1440))
             or y_mean.shape != (12,) or y_std.shape != (12,)):
         raise ValueError("Unexpected monthly driver or normalization dimensions")
 
@@ -268,18 +270,12 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
             local_row0 = row_write0 - row0
             rows = np.arange(row0, row0 + tile_size)
             lat = 90.0 - (rows + 0.5) * 0.05
-            rows_05 = np.rint((lat + 90.0) * 2.0).astype(int).clip(0, 359)
-            rows_025 = np.rint((90.0 - lat) / 0.25).astype(int).clip(0, 720)
             for col_index, col0 in enumerate(col_starts):
                 col_write0 = max(col0, col_starts[col_index - 1] + tile_size) if col_index else col0
                 local_col0 = col_write0 - col0
                 cols = np.arange(col0, col0 + tile_size)
                 lon = -180.0 + (cols + 0.5) * 0.05
-                cols_05 = np.rint((lon + 180.0) * 2.0).astype(int).clip(0, 719)
-                cols_025 = np.rint(np.mod(lon, 360.0) / 0.25).astype(int) % 1440
-                drivers = np.empty((tile_size, tile_size, 12, 17), dtype=np.float32)
-                drivers[..., :16] = coarse[rows_05[:, None], cols_05[None, :]]
-                drivers[..., 16] = soil[:, rows_025[:, None], cols_025[None, :]].transpose(1, 2, 0)
+                drivers, _ = sample_driver_tile(coarse, soil, lat, lon)
                 alphaearth = source.read(
                     window=Window(col0, row0, tile_size, tile_size), masked=True,
                 ).filled(np.nan).astype(np.float32)
@@ -333,6 +329,7 @@ def main():
     parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
     parser.add_argument("--output-dir", type=Path, default=PRODUCT_DIR,
                         help="Directory containing only the completed monthly GeoTIFFs")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg")
     parser.add_argument("--upland-fraction", type=Path, default=UPLAND_PATH)
     parser.add_argument("--yearly", action="store_true",
                         help="Also derive annual mean TIFFs and PNGs from the monthly products")
@@ -356,7 +353,7 @@ def main():
         parser.error("--review-upland and --processed-output-dir require --postprocess-existing")
     for year in args.years:
         run_unet(year, args.output_dir, args.upland_fraction,
-                 args.yearly, args.yearly_output_dir, args.skip_existing)
+                 args.yearly, args.yearly_output_dir, args.skip_existing, args.data_dir)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,27 @@ def alphaearth_path(year):
     return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
+def sample_driver_tile(coarse, soil, latitude, longitude):
+    """Sample matching drivers for native 0.05° pixel centers."""
+    if soil.shape == (12, 360, 720):
+        rows = np.floor((latitude + 90.0) * 2.0).astype(int).clip(0, 359)
+        cols = np.floor((longitude + 180.0) * 2.0).astype(int).clip(0, 719)
+        soil_rows, soil_cols = rows, cols
+    elif soil.shape == (12, 721, 1440):
+        # Retain historical sampling for the original mixed-source cache.
+        rows = np.rint((latitude + 90.0) * 2.0).astype(int).clip(0, 359)
+        cols = np.rint((longitude + 180.0) * 2.0).astype(int).clip(0, 719)
+        soil_rows = np.rint((90.0 - latitude) / 0.25).astype(int).clip(0, 720)
+        soil_cols = np.rint(np.mod(longitude, 360.0) / 0.25).astype(int) % 1440
+    else:
+        raise ValueError(f"Unexpected soil moisture grid: {soil.shape}")
+    drivers = np.empty((len(latitude), len(longitude), 12, 17), dtype=np.float32)
+    drivers[..., :16] = coarse[rows[:, None], cols[None, :]]
+    drivers[..., 16] = soil[:, soil_rows[:, None], soil_cols[None, :]].transpose(1, 2, 0)
+    parent_id = rows[:, None] * 720 + cols[None, :]
+    return drivers, parent_id
+
+
 class ConvBlock(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
@@ -121,10 +142,10 @@ class ResidualTileDataset(Dataset):
     """Return annual 0.05° tiles aligned to the AlphaEarth VRT."""
 
     def __init__(self, year=2020, tile_size=256, site_keys=None, normalization=None,
-                 temporal_split=None):
+                 temporal_split=None, data_dir=None):
         self.year = year
         self.tile_size = tile_size
-        self.data_dir = ROOT / "data_processed/residual_005deg"
+        self.data_dir = Path(data_dir) if data_dir is not None else ROOT / "data_processed/residual_005deg"
         self.alphaearth_path = alphaearth_path(year)
         self.coarse = np.load(
             self.data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r"
@@ -153,17 +174,29 @@ class ResidualTileDataset(Dataset):
         self.site_labels = chamber["labels"][self.site_indices].astype(np.float32)
         self.site_labels = (self.site_labels - self.y_mean) / self.y_std
 
-        origins = {
-            (
-                min(int(row) // tile_size * tile_size, 3600 - tile_size),
-                min(int(col) // tile_size * tile_size, 7200 - tile_size),
-            )
-            for row, col in zip(self.site_rows, self.site_cols)
-        }
-        self.origins = sorted(origins)
+        stride = tile_size
+        if self.soil.shape == (12, 360, 720):
+            if tile_size < 10:
+                raise ValueError("ERA5 tiles must contain at least one 10×10 parent cell")
+            # Align ownership to parent boundaries; overlap keeps full parent cells.
+            stride = tile_size // 10 * 10
+        self.site_origins = np.column_stack([
+            np.minimum(self.site_rows // stride * stride, 3600 - tile_size),
+            np.minimum(self.site_cols // stride * stride, 7200 - tile_size),
+        ]).astype(np.int32)
+        self.origins = sorted(set(map(tuple, self.site_origins)))
 
     def __len__(self):
         return len(self.origins)
+
+    def site_mask(self, row0, col0):
+        """Assign ERA5 observations to one window; retain legacy overlap behavior."""
+        if self.soil.shape == (12, 360, 720):
+            return np.all(self.site_origins == (row0, col0), axis=1)
+        return (
+            (self.site_rows >= row0) & (self.site_rows < row0 + self.tile_size)
+            & (self.site_cols >= col0) & (self.site_cols < col0 + self.tile_size)
+        )
 
     def __getitem__(self, index):
         row0, col0 = self.origins[index]
@@ -173,14 +206,7 @@ class ResidualTileDataset(Dataset):
         lat = 90.0 - (rows + 0.5) * 0.05
         lon = -180.0 + (cols + 0.5) * 0.05
 
-        rows_05 = np.rint((lat + 90.0) * 2.0).astype(int).clip(0, 359)
-        cols_05 = np.rint((lon + 180.0) * 2.0).astype(int).clip(0, 719)
-        rows_025 = np.rint((90.0 - lat) / 0.25).astype(int).clip(0, 720)
-        cols_025 = np.rint(np.mod(lon, 360.0) / 0.25).astype(int) % 1440
-
-        drivers = np.empty((size, size, 12, 17), dtype=np.float32)
-        drivers[..., :16] = self.coarse[rows_05[:, None], cols_05[None, :]]
-        drivers[..., 16] = self.soil[:, rows_025[:, None], cols_025[None, :]].transpose(1, 2, 0)
+        drivers, parent_id = sample_driver_tile(self.coarse, self.soil, lat, lon)
 
         with rasterio.open(self.alphaearth_path) as source:
             window = Window(col0, row0, size, size)
@@ -195,10 +221,7 @@ class ResidualTileDataset(Dataset):
 
         label_sum = np.zeros((12, size, size), dtype=np.float32)
         label_count = np.zeros((12, size, size), dtype=np.float32)
-        inside = (
-            (self.site_rows >= row0) & (self.site_rows < row0 + size)
-            & (self.site_cols >= col0) & (self.site_cols < col0 + size)
-        )
+        inside = self.site_mask(row0, col0)
         for row, col, values in zip(
             self.site_rows[inside], self.site_cols[inside], self.site_labels[inside]
         ):
@@ -213,7 +236,6 @@ class ResidualTileDataset(Dataset):
             where=label_count > 0,
         )
 
-        parent_id = rows_05[:, None] * 720 + cols_05[None, :]
         return {
             "drivers": torch.from_numpy(drivers.transpose(2, 3, 0, 1).copy()),
             "alphaearth": torch.from_numpy(alphaearth.copy()),
@@ -317,7 +339,7 @@ def check_all_chamber_data(yearly_datasets, base_checkpoint):
         "observed_chamber_months": int(np.isfinite(y[selected]).sum()),
         "original_train_site_years": int(np.sum(selected & (splits == 0))),
         "original_test_site_years": int(np.sum(selected & (splits == 1))),
-        "normalization": str(ROOT / "data_processed/residual_005deg/normalization_all.npz"),
+        "normalization": str(yearly_datasets[0].data_dir / "normalization_all.npz"),
         "base_normalization_snapshot": str(snapshot) if snapshot.exists() else None,
     }
 
@@ -446,6 +468,7 @@ def main():
     parser.add_argument("--lr", type=float, default=defaults.residual_lr)
     parser.add_argument("--base-checkpoint", type=Path, default=Path(defaults.base_lstm_ckpt))
     parser.add_argument("--checkpoint", type=Path, default=Path(defaults.residual_unet_ckpt))
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg")
     parser.add_argument("--seed", type=int, default=defaults.seed)
     parser.add_argument("--threads", type=int, default=defaults.num_threads)
     parser.add_argument("--check-data", action="store_true", help="Check all-chamber coverage and scaling, then exit")
@@ -480,7 +503,8 @@ def main():
         STATIC_AE,
     )
     yearly_datasets = [
-        ResidualTileDataset(year, args.tile_size, site_keys=None, temporal_split=None)
+        ResidualTileDataset(year, args.tile_size, site_keys=None, temporal_split=None,
+                            data_dir=args.data_dir)
         for year in args.years
     ]
     coverage = check_all_chamber_data(yearly_datasets, config.base_lstm_ckpt)

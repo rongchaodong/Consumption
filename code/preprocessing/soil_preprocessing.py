@@ -1,4 +1,5 @@
 import numpy as np
+from pathlib import Path
 import rasterio
 from rasterio.warp import reproject, Resampling
 from rasterio.transform import from_bounds
@@ -7,9 +8,9 @@ from netCDF4 import Dataset
 
 TARGET = dict(
     n_lat=360, n_lon=720,
-    lats=np.linspace(-90.0, 89.5, 360),
-    lons=np.linspace(-180.0, 179.5, 720),
-    transform=from_bounds(-180.25, -90.25, 179.75, 89.75, 720, 360),
+    lats=np.linspace(-89.75, 89.75, 360),
+    lons=np.linspace(-179.75, 179.75, 720),
+    transform=from_bounds(-180, -90, 180, 90, 720, 360),
     crs=rasterio.crs.CRS.from_epsg(4326),
 )
 
@@ -36,7 +37,10 @@ def regrid_tif(tif_path, out_path, var_name, units='', long_name='',
 
     dst = np.flipud(dst)
 
-    with Dataset(out_path, 'w') as nc:
+    out_path = Path(out_path)
+    temporary = out_path.with_suffix('.nc.part')
+    with Dataset(temporary, 'w') as nc:
+        nc.grid_convention = 'cell_center'
         nc.createDimension('lat', TARGET['n_lat'])
         nc.createDimension('lon', TARGET['n_lon'])
  
@@ -56,20 +60,24 @@ def regrid_tif(tif_path, out_path, var_name, units='', long_name='',
         v.long_name = long_name
         v[:] = np.where(np.isfinite(dst), dst, -9999.0)
 
+    temporary.replace(out_path)
     valid = dst[np.isfinite(dst)]
-    print(f"{out_path.split('/')[-1]} valid: {len(valid)}/{dst.size}  |  min/max: {valid.min():.2f}~{valid.max():.2f}")
+    print(f"{out_path.name} valid: {len(valid)}/{dst.size}  |  min/max: {valid.min():.2f}~{valid.max():.2f}")
     return dst
 
 
 if __name__ == '__main__':
+    driver_dir = Path(__file__).resolve().parents[2] / 'Dataset/driver'
+    # soil features are in 0.449° resolution originally
     files = [
-        ('../../Dataset/driver/SOC_50km.tif',  '../../Dataset/driver/SOC.nc',  'SOC',  'dg/kg', 'Soil Organic Carbon 0-5cm mean'),
-        ('../../Dataset/driver/Clay_50km.tif', '../../Dataset/driver/Clay.nc', 'Clay', 'g/kg',  'Clay content 0-5cm mean'),
-        ('../../Dataset/driver/Ph_50km.tif',   '../../Dataset/driver/Ph.nc',   'Ph',   'pH*10', 'Soil pH 0-5cm mean'),
-        ('../../Dataset/driver/Sand_50km.tif', '../../Dataset/driver/Sand.nc', 'Sand', 'g/kg',  'Sand content 0-5cm mean'),
-        ('../../Dataset/driver/Silt_50km.tif', '../../Dataset/driver/Silt.nc', 'Silt', 'g/kg',  'Silt content 0-5cm mean'),
-        ('../../Dataset/driver/Bd_50km.tif',   '../../Dataset/driver/Bd.nc',   'Bd',   'cg/cm3','Bulk density 0-5cm mean'),
+        ('SOC', 'dg/kg', 'Soil Organic Carbon 0-5cm mean'),
+        ('Clay', 'g/kg', 'Clay content 0-5cm mean'),
+        ('Ph', 'pH*10', 'Soil pH 0-5cm mean'),
+        ('Sand', 'g/kg', 'Sand content 0-5cm mean'),
+        ('Silt', 'g/kg', 'Silt content 0-5cm mean'),
+        ('Bd', 'cg/cm3', 'Bulk density 0-5cm mean'),
     ]
 
-    for tif_path, out_path, var_name, units, long_name in files:
-        regrid_tif(tif_path, out_path, var_name, units, long_name)
+    for var_name, units, long_name in files:
+        regrid_tif(driver_dir / f'{var_name}_50km.tif', driver_dir / f'{var_name}.nc',
+                   var_name, units, long_name)

@@ -1,13 +1,19 @@
 #!/bin/bash -l
-#PBS -N temporal_unet
+#PBS -N unet_new_data
 #PBS -A UMCP0052
 #PBS -q main
-#PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l select=1:ncpus=8:mem=32gb:ngpus=1:gpu_type=a100_40gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/temporal_005deg.pbs.log
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/temporal_unet_new_data.pbs.log
 
-set -e
+set -euo pipefail
+module load cuda
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
 cd /glade/u/home/rdong/uptake/Consumption
-source ../env
-python -u code/training/train_temporal_residual_005deg.py
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+exec "$python_bin" -B -u code/training/train_temporal_residual_005deg.py \
+    --epochs 80 --seed 42 --checkpoint-suffix new_data \
+    --base-checkpoint code/model_save/lstm/temporal_new_data/base_lstm_temporal_new_data.pth \
+    --data-dir data_processed/residual_005deg_era5 \
+    --output-dir code/model_save/residual_unet/temporal_new_data

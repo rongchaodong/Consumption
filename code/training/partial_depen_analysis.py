@@ -197,11 +197,7 @@ def retrain_base(config, dataset, args):
     torch.manual_seed(args.seed)
     if config.device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
-    # Match train_base's five-item batch interface; the LSTM ignores AE/flags.
-    training_data = TensorDataset(
-        dataset.features, dataset.alphaearth, torch.empty((len(dataset), 0)),
-        torch.zeros(len(dataset), dtype=torch.bool), dataset.targets,
-    )
+    training_data = TensorDataset(dataset.features, dataset.targets)
     loader = DataLoader(training_data, batch_size=args.train_batch_size, shuffle=True)
     model = Base_LSTM(config).to(config.device)  # Fresh initialization, no warm start.
     metadata = {

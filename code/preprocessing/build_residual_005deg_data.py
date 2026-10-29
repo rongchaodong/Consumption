@@ -12,10 +12,13 @@ ROOT = Path(__file__).resolve().parents[2]
 DRIVER_DIR = ROOT / "Dataset/driver"
 AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 CHAMBER_DIR = ROOT / "data_processed/chamber/all"
-OUTPUT_DIR = ROOT / "data_processed/residual_005deg"
+ERA5_DIR = ROOT.parent / "data_processed"
+OUTPUT_DIR = ROOT / "data_processed/residual_005deg_era5"
 
 HEIGHT, WIDTH = 3600, 7200
 RESOLUTION = 0.05
+COARSE_LATITUDE = np.arange(-89.75, 90, 0.5)
+COARSE_LONGITUDE = np.arange(-179.75, 180, 0.5)
 STATIC = [
     "clelev", "Clay", "Sand", "Silt", "cltveg", "Ph", "Bd",
     "vegetation_type_11", "climatetype", "SOC",
@@ -34,6 +37,20 @@ def alphaearth_path(year):
 def load_array(path, variable):
     with xr.open_dataset(path) as dataset:
         return dataset[variable].values.astype(np.float32)
+
+
+def load_era5(year, variable):
+    name = "soil" if variable == "SM" else variable
+    path = ERA5_DIR / f"monthly_ERA5_{name}_{year}.nc"
+    with xr.open_dataset(path) as dataset:
+        values = dataset[variable]
+        np.testing.assert_array_equal(dataset.latitude.values, COARSE_LATITUDE)
+        np.testing.assert_array_equal(dataset.longitude.values, COARSE_LONGITUDE)
+        if (values.dims != ("latitude", "longitude", "time")
+                or not np.array_equal(dataset.time.dt.month.values, np.arange(1, 13))
+                or not np.all(dataset.time.dt.year.values == year)):
+            raise ValueError(f"Expected January–December on the unified 0.5° grid: {path}")
+        return values.values.astype(np.float32)
 
 
 def load_year_value(path, year):
@@ -56,7 +73,7 @@ def chamber_data():
     return x, y, split
 
 
-def write_chamber(year, vrt_path, x, y, split):
+def write_chamber(year, vrt_path, x, y, split, output_dir=OUTPUT_DIR):
     years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
     keep = years == year
 
@@ -65,13 +82,23 @@ def write_chamber(year, vrt_path, x, y, split):
             source.index(float(lon), float(lat))
             for lat, lon in x[keep, 0, 1:3]
         ]
-    rows = [row for row, _ in locations]
-    cols = [col for _, col in locations]
+    rows = np.asarray([row for row, _ in locations], dtype=np.int32)
+    cols = np.asarray([col for _, col in locations], dtype=np.int32)
+    latitude = x[keep, 0, 1]
+    coarse_row = (latitude + 90) * 2
+    # Raster rows descend southwards; an exact coarse boundary belongs north,
+    # matching chamber.ipynb's floor lookup on the ascending 0.5° grid.
+    boundary = ((latitude > -90) & (latitude < 90)
+                & (coarse_row == np.floor(coarse_row)))
+    south_side = 359 - rows // 10 < np.floor(coarse_row)
+    rows[boundary & south_side] -= 1
+    rows = rows.clip(0, HEIGHT - 1)
+    cols = cols.clip(0, WIDTH - 1)
 
     np.savez(
-        OUTPUT_DIR / f"chamber_{year}.npz",
-        row=np.asarray(rows, dtype=np.int32),
-        col=np.asarray(cols, dtype=np.int32),
+        output_dir / f"chamber_{year}.npz",
+        row=rows,
+        col=cols,
         latitude=x[keep, 0, 1],
         longitude=x[keep, 0, 2],
         labels=y[keep],
@@ -79,10 +106,10 @@ def write_chamber(year, vrt_path, x, y, split):
     )
 
 
-def write_stats(x, y):
+def write_stats(x, y, output_dir=OUTPUT_DIR):
     x_for_stats = x.astype(np.float32)
     np.savez(
-        OUTPUT_DIR / "normalization_all.npz",
+        output_dir / "normalization_all.npz",
         x_mean=np.nanmean(x_for_stats, axis=(0, 1))[3:],
         x_std=np.nanstd(x_for_stats, axis=(0, 1))[3:],
         y_mean=np.nanmean(y, axis=0),
@@ -91,25 +118,16 @@ def write_stats(x, y):
     )
 
 
-def write_drivers(year):
+def write_drivers(year, output_dir=OUTPUT_DIR):
     static = np.stack(
         [load_array(DRIVER_DIR / f"{name}.nc", name) for name in STATIC],
         axis=-1,
     )
-    climate_files = []
-    for name in CLIMATE:
-        path = DRIVER_DIR / f"monthly_ERA5_{name}_{year}.nc"
-        if not path.exists():
-            path = DRIVER_DIR / f"monthly_ecmwf_{name}_{year}.nc"
-        climate_files.append(path)
     climate = np.stack(
-        [load_array(path, name) for path, name in zip(climate_files, CLIMATE)],
+        [load_era5(year, name) for name in CLIMATE],
         axis=-1,
     )
-    with xr.open_dataset(DRIVER_DIR / "ERA5_monthly_SM_layer1_1979_2025.nc") as dataset:
-        soil = dataset["swvl1"].sel(valid_time=str(year)).values.astype(np.float32)
-        soil_latitude = dataset["latitude"].values
-        soil_longitude = dataset["longitude"].values
+    soil = load_era5(year, "SM").transpose(2, 0, 1)
 
     ch4 = load_year_value(DRIVER_DIR / "ch4-1979-2025.txt", year)
     co2 = load_year_value(DRIVER_DIR / "kco21979-2025.txt", year)
@@ -120,34 +138,41 @@ def write_drivers(year):
     coarse[:, :, :, 11] = co2
     coarse[:, :, :, 12:16] = climate
 
-    np.save(OUTPUT_DIR / f"coarse_drivers_{year}.npy", coarse)
-    np.save(OUTPUT_DIR / f"soil_moisture_{year}.npy", soil)
+    np.save(output_dir / f"coarse_drivers_{year}.npy", coarse)
+    np.save(output_dir / f"soil_moisture_{year}.npy", soil)
+    print(f"Saved coarse drivers {coarse.shape} and soil moisture {soil.shape}", flush=True)
+
+
+def write_grid(output_dir=OUTPUT_DIR):
     np.savez(
-        OUTPUT_DIR / "grid.npz",
+        output_dir / "grid.npz",
         height=HEIGHT,
         width=WIDTH,
         resolution=RESOLUTION,
         transform=np.asarray([RESOLUTION, 0, -180, 0, -RESOLUTION, 90]),
-        soil_latitude=soil_latitude,
-        soil_longitude=soil_longitude,
+        coarse_latitude=COARSE_LATITUDE,
+        coarse_longitude=COARSE_LONGITUDE,
+        soil_latitude=COARSE_LATITUDE,
+        soil_longitude=COARSE_LONGITUDE,
     )
-    print(f"Saved coarse drivers {coarse.shape} and soil moisture {soil.shape}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--years", type=int, nargs="+", default=list(range(1979, 2026)))
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     args = parser.parse_args()
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     x, y, split = chamber_data()
-    write_stats(x, y)
+    write_stats(x, y, args.output_dir)
+    write_grid(args.output_dir)
+    sample_years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
     for year in args.years:
-        write_chamber(year, alphaearth_path(year), x, y, split)
-        write_drivers(year)
-        sample_years = 1950 + (np.rint(x[:, 0, 0]).astype(int) - 1) // 12
-        print(f"Saved {(sample_years == year).sum()} chamber site-years for {year}")
-    print(f"Saved residual-downscaling data in {OUTPUT_DIR}")
+        write_chamber(year, alphaearth_path(year), x, y, split, args.output_dir)
+        write_drivers(year, args.output_dir)
+        print(f"Saved {(sample_years == year).sum()} chamber site-years for {year}", flush=True)
+    print(f"Saved residual-downscaling data in {args.output_dir}", flush=True)
 
 
 if __name__ == "__main__":

@@ -13,4 +13,4 @@ source ../env
 for fold in 1 2 3 4 5; do
     python -u code/training/train_spatial_residual_005deg.py --base-only --base-epochs 50 --fold "$fold"
 done
-python -u code/training/train_spatial_residual_005deg.py --base-only --base-epochs 50 --summarize
+python -u code/training/train_spatial_residual_005deg.py --base-only --base-epochs 50 --summarize --compare-base-epochs

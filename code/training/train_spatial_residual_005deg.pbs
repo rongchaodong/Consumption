@@ -1,13 +1,19 @@
 #!/bin/bash -l
-#PBS -N spatial_unet
+#PBS -N spatial_unet_new_data
 #PBS -A UMCP0052
 #PBS -q main
-#PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l select=1:ncpus=8:mem=32gb:ngpus=1:gpu_type=a100_40gb
 #PBS -l walltime=12:00:00
 #PBS -j oe
 
-set -e
+set -euo pipefail
+module load cuda
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
 cd /glade/u/home/rdong/uptake/Consumption
-source ../env
-
-python -u code/training/train_spatial_residual_005deg.py --fold "${FOLD}"
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+fold="${FOLD:?Submit with FOLD=1..5}"
+exec "$python_bin" -B -u code/training/train_spatial_residual_005deg.py \
+    --fold "$fold" --epochs 80 --seed 42 --checkpoint-suffix new_data \
+    --base-checkpoint "code/model_save/lstm/spatial_new_data/fold_${fold}/base_lstm_new_data.pth" \
+    --data-dir data_processed/residual_005deg_era5 \
+    --output-dir code/model_save/residual_unet/spatial_new_data

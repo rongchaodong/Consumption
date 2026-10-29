@@ -43,8 +43,7 @@ def load_observations(seed, task):
     folds = np.zeros(len(x), dtype=int)
     checks = []
 
-    # The class uses paths relative to training/, and loads embeddings even for
-    # model='lstm'. Instantiating it ensures future split changes fail visibly.
+    # Instantiate the dataset to verify that the held-out splits still match.
     cwd = Path.cwd()
     try:
         os.chdir(TRAINING)
@@ -53,7 +52,7 @@ def load_observations(seed, task):
             for fold in (range(1, 6) if kind == "spatial" else [0]):
                 dataset = ChamberAllDataset(
                     None, mode="test", task_type=kind, random_seed=seed,
-                    fold=max(fold - 1, 0), model="lstm", alphaearth="005deg")
+                    fold=max(fold - 1, 0))
                 selected = (np.isin(sites, list(dataset.spatial_sites))
                             if kind == "spatial" else temporal_test)
                 np.testing.assert_array_equal(dataset.x_data.numpy(), x[selected].astype(np.float32))

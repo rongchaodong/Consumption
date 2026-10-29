@@ -47,10 +47,7 @@ def evaluate_year(year, base_model, unet, device, dataset=None, check_global=Tru
         base = (base * std + mean)[:, 0].cpu().numpy()
         final = (final * std + mean)[:, 0].cpu().numpy()
 
-        inside = (
-            (dataset.site_rows >= row0) & (dataset.site_rows < row0 + height)
-            & (dataset.site_cols >= col0) & (dataset.site_cols < col0 + width)
-        )
+        inside = dataset.site_mask(row0, col0)
         rows = dataset.site_rows[inside] - row0
         cols = dataset.site_cols[inside] - col0
         predictions[inside, :, 0] = base[:, rows, cols].T
