@@ -4,25 +4,30 @@ import torch
 
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "model_save"
-BASE_CHECKPOINT = MODEL_DIR / "lstm/chamber_all_baseline_ynorm_retrain_20261016_seed42.pth"
+BASE_CHECKPOINT = MODEL_DIR / "lstm/chamber_all_baseline_ynorm_new_data_all.pth"
 REFERENCE_BASE_CHECKPOINT = MODEL_DIR / "lstm/chamber_all_baseline_ynorm.pth"
 UNET_CHECKPOINT = (
-    MODEL_DIR / "residual_unet/residual_downscaler_005deg_history_static_ae_base_seed42_ynorm.pth"
+    MODEL_DIR / "residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth"
 )
+DRIVER_NAMES = [
+    "clelev", "Clay", "Sand", "Silt", "cltveg", "Ph", "Bd",
+    "vegetation_type_11", "climatetype", "SOC", "PREC", "SOLR", "TAIR", "VAPR", "SM",
+]
 
 
 class Config:
-    def __init__(self, batch_size=128, enc_in=17, n_hidden=64, interpolation=False):
+    def __init__(self, batch_size=128, enc_in=15, n_hidden=64, interpolation=False):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.batch_size = batch_size
         self.interpolation = interpolation
         if self.interpolation:
-            self.enc_in = 20  # 17 original features + 3 for lat, lon, and year
+            self.enc_in = enc_in + 3  # drivers plus latitude, longitude and time
         else:
             self.enc_in = enc_in
         self.hidden_size = n_hidden
         self.batch_first = True 
         self.num_layers = 3
+        self.bidirectional = True
         self.input_size = self.enc_in
         self.output_size = 1
         self.seq_len = 12
@@ -52,7 +57,7 @@ class Config:
 
         # TimeMixer
         self.down_sampling_window = 2   # default is 2
-        self.channel_independence = 0   # 0: False 17->1, 1: True 17->17, independent processing per channel
+        self.channel_independence = 0   # 0: joint processing, 1: independent processing per channel
         self.moving_avg = 25            # daily data is 30 to divide the 365 into nearly 12 months
         
         self.down_sampling_layers = 3   # (365 -> 182 -> 91 -> 45)
@@ -85,14 +90,14 @@ class Config:
 
         self.num_context_years = 4
 
-        # Accepted all-chamber Base fit; PDP batches are inference batches.
+        # Accepted all-chamber 15-driver, 12-month BiLSTM.
         self.base_epochs = 80
         self.base_train_batch_size = 8
         self.base_lr = 1e-3
         self.seed = 42
         self.num_threads = 4
-        self.pdp_batch_size = 64
-        self.pdp_num_grid_points = 50
+        self.ale_batch_size = 64
+        self.ale_num_bins = 20
 
         # Residual U-Net
         self.use_residual_unet = False

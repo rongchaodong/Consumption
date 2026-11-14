@@ -33,7 +33,7 @@ def prepare_case(config, case):
     ae_paths = [legacy.AE_DIR / f"AlphaEarth_64D_{case['year']}_10m_{case['file_name']}_r{r:04d}_c{c:04d}.tif"
                 for r, c in case["cells"]]
     input_paths = [*ae_paths, legacy.DATA_DIR / f"coarse_drivers_{case['year']}.npy",
-                   legacy.DATA_DIR / f"soil_moisture_{case['year']}.npy", legacy.DATA_DIR / "normalization_all.npz"]
+                   legacy.DATA_DIR / "normalization_all.npz"]
     identity = {"algorithm": "direct_native_10m_seed42_original_inference_v1", "month": month,
                 "checkpoints": selected_checkpoints(), "inputs": signature(input_paths)}
     paths = {name: directory / f"{prefix}_{name}.tif" for name in ("base", "final", "residual", "gate")}

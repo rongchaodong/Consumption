@@ -257,7 +257,7 @@ def evaluate(args):
         stem = f"{task}_fold_{fold}" if task == "spatial" else task
         frame.to_csv(output / f"{stem}_matches.csv", index=False)
         rows.extend(scores(frame, task, fold))
-        reference = args.reference_root / f"{task}_005deg"
+        reference = args.reference_root / f"{task}_new_data"
         if task == "spatial":
             reference /= f"fold_{fold}"
         reference /= "predictions.csv"

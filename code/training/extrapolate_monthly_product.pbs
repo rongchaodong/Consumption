@@ -1,5 +1,5 @@
 #!/bin/bash -l
-#PBS -N monthly_005deg
+#PBS -N monthly_new_data
 #PBS -A UMCP0052
 #PBS -q main
 #PBS -l select=1:ncpus=8:mem=64gb:ngpus=1:gpu_type=a100_40gb
@@ -10,15 +10,26 @@
 
 set -euo pipefail
 module load cuda
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=8 MPLBACKEND=Agg
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=8 MPLBACKEND=Agg
 cd /glade/u/home/rdong/uptake/Consumption
 python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
 product_year="${PBS_ARRAY_INDEX:?This script requires a PBS array index}"
-exec > "code/training/log/monthly_product_${product_year}_${PBS_JOBID}.log" 2>&1
+exec > "code/training/log/monthly_product_new_data_${product_year}_${PBS_JOBID}.log" 2>&1
 
 "$python_bin" -c 'import torch; print("CUDA:", torch.cuda.is_available(), flush=True); assert torch.cuda.is_available(), "GPU is required for production inference"'
-"$python_bin" -u code/training/extrapolation_005deg.py \
+"$python_bin" -B -u code/training/extrapolation_005deg.py \
     --years "$product_year" \
-    --output-dir /glade/work/rdong/uptake/product \
-    --yearly \
-    --skip-existing
+    --base-checkpoint code/model_save/lstm/chamber_all_baseline_ynorm_new_data_all.pth \
+    --unet-checkpoint code/model_save/residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth \
+    --data-dir data_processed/residual_005deg_era5 \
+    --output-dir /glade/work/rdong/uptake/product/new_data \
+    --unprocessed-base --yearly --no-yearly-plots \
+    --yearly-output-dir code/training/figure/new_data/cache/yearly \
+    --overwrite
+
+"$python_bin" -B -u code/training/plot_code/plot_yearly_maps.py \
+    --years "$product_year" \
+    --yearly-dir code/training/figure/new_data/cache/yearly \
+    --output-dir code/training/figure/new_data \
+    --base-checkpoint code/model_save/lstm/chamber_all_baseline_ynorm_new_data_all.pth \
+    --unet-checkpoint code/model_save/residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth

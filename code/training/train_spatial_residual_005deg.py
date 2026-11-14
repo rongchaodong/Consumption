@@ -22,7 +22,7 @@ from train_residual_downscaler import (
     train_residual_downscaler,
 )
 
-OUTPUT = ROOT / "code/model_save/residual_unet/spatial_005deg"
+OUTPUT = ROOT / "code/model_save/residual_unet/spatial_new_data"
 
 
 def report(message):
@@ -228,16 +228,16 @@ def main(default_task="spatial"):
     parser.add_argument("--base-only", action="store_true")
     parser.add_argument("--base-checkpoint", type=Path,
                         help="Reuse a Base fit with matching normalization.npz in its directory")
-    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg_era5")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--checkpoint-suffix", default="")
+    parser.add_argument("--checkpoint-suffix", default="new_data")
     parser.add_argument("--summarize", action="store_true")
     parser.add_argument("--compare-base-epochs", action="store_true",
                         help="Also compare the historical 80-epoch spatial Base experiment")
     args = parser.parse_args()
-    default_output = (ROOT / f"code/model_save/lstm/{args.task}_005deg_{args.base_epochs}ep"
-                      if args.base_only else OUTPUT.with_name(f"{args.task}_005deg"))
+    default_output = (ROOT / f"code/model_save/lstm/{args.task}_new_data"
+                      if args.base_only else OUTPUT.with_name(f"{args.task}_new_data"))
     args.output_dir = (args.output_dir or default_output).resolve()
     args.data_dir = args.data_dir.resolve()
     if args.base_checkpoint is not None:

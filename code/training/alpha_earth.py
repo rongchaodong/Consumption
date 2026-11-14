@@ -4,13 +4,9 @@ import torch.nn as nn
 class Base_LSTM(nn.Module):
     def __init__(self, configs):
         super().__init__()
-        self.lstm = nn.LSTM(configs.input_size, configs.hidden_size, num_layers=3, batch_first=True, dropout=0.2)
-        # self.head = nn.Sequential(
-        #     nn.Linear(configs.hidden_size, configs.hidden_size // 4),
-        #     nn.GELU(),
-        #     nn.Linear(configs.hidden_size // 4, configs.output_size)
-        # )
-        self.head = nn.Linear(configs.hidden_size, configs.output_size)
+        self.lstm = nn.LSTM(configs.input_size, configs.hidden_size, num_layers=3,
+                            batch_first=True, dropout=0.2, bidirectional=configs.bidirectional)
+        self.head = nn.Linear(configs.hidden_size * (2 if configs.bidirectional else 1), configs.output_size)
     def forward(self, x):
         out, _ = self.lstm(x)
         pred = self.head(out).squeeze(-1)

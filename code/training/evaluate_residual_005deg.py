@@ -31,7 +31,7 @@ def evaluate_year(year, base_model, unet, device, dataset=None, check_global=Tru
 
     for index, (row0, col0) in enumerate(dataset.origins):
         item = dataset[index]
-        drivers = item["drivers"][None].to(device)  # [1,12,17,H,W]
+        drivers = item["drivers"][None].to(device)  # [1,12,15,H,W]
         height, width = drivers.shape[-2:]
         valid = item["valid"].to(device)
         base = base_lstm_for_tiles(base_model, drivers).reshape(12, 1, height, width)
@@ -104,7 +104,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     years = args.years or [
         int(path.stem.split("_")[1])
-        for path in sorted((ROOT / "data_processed/residual_005deg").glob("chamber_*.npz"))
+        for path in sorted((ROOT / "data_processed/residual_005deg_era5").glob("chamber_*.npz"))
         if np.isfinite(np.load(path)["labels"]).any()
     ]
     config = Config()

@@ -23,8 +23,8 @@ STATIC = [
     "clelev", "Clay", "Sand", "Silt", "cltveg", "Ph", "Bd",
     "vegetation_type_11", "climatetype", "SOC",
 ]
-CLIMATE = ["PREC", "SOLR", "TAIR", "VAPR"]
-DRIVER_NAMES = STATIC + ["CH4", "CO2"] + CLIMATE + ["SM"]
+CLIMATE = ["PREC", "SOLR", "TAIR", "VAPR", "SM"]
+DRIVER_NAMES = STATIC + CLIMATE
 STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
 
 
@@ -51,12 +51,6 @@ def load_era5(year, variable):
                 or not np.all(dataset.time.dt.year.values == year)):
             raise ValueError(f"Expected January–December on the unified 0.5° grid: {path}")
         return values.values.astype(np.float32)
-
-
-def load_year_value(path, year):
-    with open(path) as file:
-        values = {int(line.split()[0]): float(line.split()[1]) for line in file}
-    return values[year]
 
 
 def chamber_data():
@@ -107,6 +101,8 @@ def write_chamber(year, vrt_path, x, y, split, output_dir=OUTPUT_DIR):
 
 
 def write_stats(x, y, output_dir=OUTPUT_DIR):
+    if x.shape[1:] != (12, len(DRIVER_NAMES) + 3):
+        raise ValueError("Expected chamber X with 12 months, 3 metadata columns and 15 drivers")
     x_for_stats = x.astype(np.float32)
     np.savez(
         output_dir / "normalization_all.npz",
@@ -127,20 +123,12 @@ def write_drivers(year, output_dir=OUTPUT_DIR):
         [load_era5(year, name) for name in CLIMATE],
         axis=-1,
     )
-    soil = load_era5(year, "SM").transpose(2, 0, 1)
-
-    ch4 = load_year_value(DRIVER_DIR / "ch4-1979-2025.txt", year)
-    co2 = load_year_value(DRIVER_DIR / "kco21979-2025.txt", year)
-
-    coarse = np.empty((360, 720, 12, 16), dtype=np.float32)
-    coarse[:, :, :, :10] = static[:, :, None, :]
-    coarse[:, :, :, 10] = ch4
-    coarse[:, :, :, 11] = co2
-    coarse[:, :, :, 12:16] = climate
+    coarse = np.empty((360, 720, 12, len(DRIVER_NAMES)), dtype=np.float32)
+    coarse[:, :, :, :len(STATIC)] = static[:, :, None, :]
+    coarse[:, :, :, len(STATIC):] = climate
 
     np.save(output_dir / f"coarse_drivers_{year}.npy", coarse)
-    np.save(output_dir / f"soil_moisture_{year}.npy", soil)
-    print(f"Saved coarse drivers {coarse.shape} and soil moisture {soil.shape}", flush=True)
+    print(f"Saved all 15 drivers, including SM: {coarse.shape}", flush=True)
 
 
 def write_grid(output_dir=OUTPUT_DIR):
@@ -152,8 +140,6 @@ def write_grid(output_dir=OUTPUT_DIR):
         transform=np.asarray([RESOLUTION, 0, -180, 0, -RESOLUTION, 90]),
         coarse_latitude=COARSE_LATITUDE,
         coarse_longitude=COARSE_LONGITUDE,
-        soil_latitude=COARSE_LATITUDE,
-        soil_longitude=COARSE_LONGITUDE,
     )
 
 

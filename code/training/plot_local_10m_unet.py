@@ -14,14 +14,15 @@ from rasterio.transform import Affine, array_bounds, rowcol
 from rasterio.warp import transform_bounds
 import torch
 
-from config import Config, UNET_CHECKPOINT
+from config import Config, DRIVER_NAMES, UNET_CHECKPOINT
 from extrapolation_005deg import save_geotiff
 from plot_local_residual_diagnostics import OpenStreetMap, load_models
+from train_residual_downscaler import sample_driver_tile
 
 
 ROOT = Path(__file__).resolve().parents[2]
 AE_DIR = ROOT / "Dataset/AlphaEarth_10m_Chamber_Cases"
-DATA_DIR = ROOT / "data_processed/residual_005deg"
+DATA_DIR = ROOT / "data_processed/residual_005deg_era5"
 CHECKPOINT = UNET_CHECKPOINT
 
 CASES = [
@@ -94,28 +95,18 @@ def load_mosaic(case):
 
 
 def load_driver_sequence(case):
-    """Return normalized annual drivers as ``[12,17]`` and Y statistics."""
+    """Return normalized annual drivers as ``[12,15]`` and Y statistics."""
     grid_row, grid_col = case["cells"][0]
     latitude = 90.0 - (grid_row + 0.5) * 0.05
     longitude = -180.0 + (grid_col + 0.5) * 0.05
-    coarse_row = int(np.rint((latitude + 90.0) * 2.0))
-    coarse_col = int(np.rint((longitude + 180.0) * 2.0))
-    soil_row = int(np.rint((90.0 - latitude) / 0.25))
-    soil_col = int(np.rint(np.mod(longitude, 360.0) / 0.25)) % 1440
-
     coarse = np.load(
         DATA_DIR / f"coarse_drivers_{case['year']}.npy", mmap_mode="r"
     )
-    soil = np.load(
-        DATA_DIR / f"soil_moisture_{case['year']}.npy", mmap_mode="r"
-    )
-    drivers = np.empty((12, 17), dtype=np.float32)
-    drivers[:, :16] = coarse[coarse_row, coarse_col]
-    drivers[:, 16] = soil[:, soil_row, soil_col]
-
-    stats = np.load(DATA_DIR / "normalization_all.npz")
-    drivers = (drivers - stats["x_mean"]) / stats["x_std"]
-    return drivers.astype(np.float32), stats["y_mean"], stats["y_std"]
+    drivers, _ = sample_driver_tile(coarse, np.array([latitude]), np.array([longitude]))
+    with np.load(DATA_DIR / "normalization_all.npz") as stats:
+        np.testing.assert_array_equal(stats["driver_names"], DRIVER_NAMES)
+        drivers = (drivers[0, 0] - stats["x_mean"]) / stats["x_std"]
+        return drivers.astype(np.float32), stats["y_mean"], stats["y_std"]
 
 
 def load_chambers(case, month):
@@ -145,7 +136,7 @@ def predict_case(case, month, config, base_model, unet):
     mask = torch.from_numpy(valid)[None, None].to(config.device)
     base_hr = base[:, index, None, None].expand(1, 1, height, width) * mask
     drivers_hr = drivers_t[:, index, :, None, None].expand(
-        1, 17, height, width
+        1, config.input_size, height, width
     ) * mask
     alphaearth_hr = torch.from_numpy(alphaearth)[None].to(config.device) * mask
     final, residual, gate = unet(base_hr, drivers_hr, alphaearth_hr)

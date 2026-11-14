@@ -1,5 +1,9 @@
 """Small numerical checks for the scientific conversions introduced here."""
 import unittest
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -58,6 +62,17 @@ class ScientificAggregationTests(unittest.TestCase):
     def test_old_product_cannot_silently_replace_seed42(self):
         with self.assertRaises(ValueError):
             require_selected_checkpoints({"base_checkpoint": "old.pth", "unet_checkpoint": "old_unet.pth"})
+
+    def test_native_inference_rejects_unet_from_previous_base(self):
+        from plot_local_residual_diagnostics import load_models
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'base.pth'
+            base.write_bytes(b'retrained base')
+            unet = Path(directory) / 'unet.pth'
+            unet.with_suffix('.json').write_text(json.dumps({'base_checkpoint_sha256': 'previous base'}))
+            with self.assertRaisesRegex(ValueError, 'different Base checkpoint'):
+                load_models(SimpleNamespace(base_lstm_ckpt=str(base)), unet)
 
 
 if __name__ == "__main__":

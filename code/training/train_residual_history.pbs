@@ -1,18 +1,21 @@
 #!/bin/bash -l
-#PBS -N residual_all_seed42
+#PBS -N unet_new_data
 #PBS -A UMCP0052
 #PBS -q main
 #PBS -l select=1:ncpus=16:mem=100gb:ngpus=1:gpu_type=a100_40gb
-#PBS -l walltime=08:00:00
+#PBS -l walltime=12:00:00
 #PBS -j oe
-#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/residual_all_seed42.pbs.log
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/unet_new_data.pbs.log
 
 set -euo pipefail
 module load cuda
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
 cd /glade/u/home/rdong/uptake/Consumption
-exec > "code/training/log/residual_all_base_seed42_${PBS_JOBID}.log" 2>&1
 python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
 
-# All chamber years and both original splits; checkpoint/settings from config.py.
-exec "$python_bin" -u code/training/train_residual_downscaler.py
+# All chamber years and both original splits, using the unified ERA5 cache.
+exec "$python_bin" -B -u code/training/train_residual_downscaler.py \
+    --epoch 80 --seed 42 \
+    --base-checkpoint code/model_save/lstm/chamber_all_baseline_ynorm_new_data_all.pth \
+    --data-dir data_processed/residual_005deg_era5 \
+    --checkpoint code/model_save/residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth

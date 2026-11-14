@@ -16,7 +16,7 @@ from shapely.geometry import Point
 
 
 HERE = Path(__file__).resolve().parent
-PREDICTIONS = HERE.parent / "model_save/residual_unet/spatial_005deg/oof_predictions.csv"
+PREDICTIONS = HERE.parent / "model_save/residual_unet/spatial_new_data/oof_predictions.csv"
 REGIONS = {
     "Europe": (-15, 45, 34, 72),
     "Japan": (123, 146, 24, 46),

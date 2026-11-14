@@ -11,7 +11,7 @@ FIGURES = {
     "global": "plot_global_comparison",
     "regional": "plot_regional_comparison",
     "high-resolution": "plot_high_resolution_10m",
-    "pdp": "plot_pdp",
+    "ale": "plot_ale",
 }
 
 
@@ -21,11 +21,16 @@ def main(argv=None, default_figure="all"):
     parser.add_argument("--config", help="JSON paths are relative to the configuration file")
     parser.add_argument("--output-dir")
     parser.add_argument("--font-dir")
+    parser.add_argument("--base-checkpoint", help="Base checkpoint for ALE; default is the selected BiLSTM")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--japan-case", choices=["Japan_35N_137p5E", "Japan_43N_142E"])
     parser.add_argument("--without-10m-postprocessing", action="store_true")
     parser.add_argument("--without-basemap", action="store_true", help="Explicit offline plain background")
     args = parser.parse_args(argv)
     config = load_config(args.config, args.output_dir)
+    config["device"] = args.device
+    if args.base_checkpoint:
+        config["ale_base_checkpoint"] = args.base_checkpoint
     config["font_dir"] = args.font_dir
     config["font"] = configure_style(args.font_dir)
     config["without_basemap"] = args.without_basemap
@@ -58,7 +63,8 @@ def main(argv=None, default_figure="all"):
         except Exception as error:
             traceback.print_exc()
             results[name] = {"status": "failed", "error": str(error)}
-        write_json(config["output_dir"] / f"figure_run_{args.figure}.json", results)
+        if args.figure != "ale":
+            write_json(config["output_dir"] / f"figure_run_{args.figure}.json", results)
     return int(any(v["status"] == "failed" for v in results.values()))
 
 

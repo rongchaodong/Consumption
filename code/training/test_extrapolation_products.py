@@ -75,8 +75,24 @@ class MonthlyProductTests(unittest.TestCase):
             for prefix in production.PRODUCT_PREFIXES.values():
                 with rasterio.open(yearly / f'{prefix}_2020_yearly.tif') as source:
                     self.assertEqual(source.count, 1)
+                    self.assertEqual(source.tags()['temporal_resolution'], 'annual')
+                    self.assertEqual(source.tags()['base_checkpoint'], str(production.BASE_CHECKPOINT.resolve()))
                     np.testing.assert_array_equal(source.read(1, window=Window(0, 0, 3, 2)),
                                                   self.expected.mean(axis=0))
+
+    def test_unprocessed_base_preserves_valid_flux_without_upland_support(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            path = Path(directory) / 'base.tif'
+            target = production.open_monthly_product(
+                stack, path, self.source, 2020, 'base', Path('upland.nc'), Path('ae.tif'),
+                processed=False, checkpoint_hashes={'base': 'base-digest'})
+            actual = production.process_monthly_tile(self.months, np.ones_like(self.fraction), self.valid)
+            target.write(actual, window=Window(0, 0, 3, 2))
+            self.assertTrue(np.isfinite(actual[:, 1, 0]).all())
+            np.testing.assert_array_equal(actual[:, self.valid], self.months[:, self.valid])
+            self.assertEqual(target.tags()['postprocessing_formula'], 'none')
+            self.assertEqual(target.tags()['upland_fraction_source'], 'none')
+            self.assertEqual(target.tags()['base_checkpoint_sha256'], 'base-digest')
 
     def test_edge_tiles_cover_every_global_cell_once(self):
         coverage = np.zeros((3600, 7200), dtype=np.uint8)
@@ -108,6 +124,16 @@ class MonthlyProductTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'different checkpoints'):
                 production.run_unet(2020, output_dir=directory, skip_existing=True)
 
+    def test_overwrite_keeps_old_products_if_recompute_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_products(directory)
+            previous = {name: path.read_bytes() for name, path in paths.items()}
+            with patch.object(production, 'Config', side_effect=RuntimeError('recompute failed')):
+                with self.assertRaisesRegex(RuntimeError, 'recompute failed'):
+                    production.run_unet(2020, output_dir=directory, overwrite=True)
+            for name, path in paths.items():
+                self.assertEqual(path.read_bytes(), previous[name])
+
     def test_alphaearth_extra_edges_are_excluded_without_changing_coordinates(self):
         source = SimpleNamespace(height=3601, width=7201, count=64,
                                  crs=self.source.crs, transform=self.source.transform)
@@ -118,22 +144,48 @@ class MonthlyProductTests(unittest.TestCase):
 
 
 class Era5GridTests(unittest.TestCase):
+    def test_global_inference_ownership_matches_training_and_keeps_full_parents(self):
+        for size in (3600, 7200):
+            starts = production.tile_starts(size, 256, stride=250)
+            owners = np.full(size, -1)
+            counts = np.zeros(size, dtype=int)
+            for index, origin in enumerate(starts):
+                start, end = index * 250, min((index + 1) * 250, size)
+                self.assertGreaterEqual(start, origin)
+                self.assertLessEqual(end, origin + 256)
+                owners[start:end] = origin
+                counts[start:end] += 1
+            pixels = np.arange(size)
+            np.testing.assert_array_equal(counts, np.ones(size))
+            np.testing.assert_array_equal(owners, np.minimum(pixels // 250 * 250, size - 256))
+            parent_start = pixels // 10 * 10
+            self.assertTrue((parent_start >= owners).all())
+            self.assertTrue((parent_start + 10 <= owners + 256).all())
+
     def test_all_fine_pixels_and_features_share_the_correct_parent(self):
         encoded = (np.arange(360, dtype=np.float32)[:, None] * 1000
                    + np.arange(720, dtype=np.float32)[None, :])
-        coarse = np.broadcast_to(encoded[:, :, None, None], (360, 720, 12, 16))
-        soil = np.broadcast_to(encoded[None], (12, 360, 720))
+        coarse = encoded[:, :, None, None] + np.arange(15, dtype=np.float32)[None, None, None, :]
+        coarse = np.broadcast_to(coarse, (360, 720, 12, 15))
         latitude = 90 - (np.arange(3600) + 0.5) * 0.05
         longitude = -180 + (np.arange(7200) + 0.5) * 0.05
         for lat, lon, rows, cols in (
             (latitude, longitude[:1], 359 - np.arange(3600) // 10, np.array([0])),
             (latitude[:1], longitude, np.array([359]), np.arange(7200) // 10),
         ):
-            drivers, parent_id = sample_driver_tile(coarse, soil, lat, lon)
+            drivers, parent_id = sample_driver_tile(coarse, lat, lon)
             expected = rows[:, None] * 1000 + cols[None, :]
+            self.assertEqual(drivers.shape, (len(lat), len(lon), 12, 15))
             np.testing.assert_array_equal(
-                drivers, np.broadcast_to(expected[:, :, None, None], drivers.shape))
+                drivers, np.broadcast_to(
+                    expected[:, :, None, None] + np.arange(15, dtype=np.float32), drivers.shape))
             np.testing.assert_array_equal(parent_id, rows[:, None] * 720 + cols[None, :])
+
+    def test_previous_split_and_17_driver_caches_are_rejected(self):
+        for columns in (14, 16):
+            coarse = np.broadcast_to(np.float32(1), (360, 720, 12, columns))
+            with self.assertRaisesRegex(ValueError, 'rebuild the residual cache'):
+                sample_driver_tile(coarse, np.array([0.]), np.array([0.]))
 
     def test_owner_windows_keep_full_parents_and_count_each_observation_once(self):
         rows = np.array([0, 29, 30, 31, 31, 249, 250, 255, 256, 3570, 3599])
@@ -145,12 +197,11 @@ class Era5GridTests(unittest.TestCase):
                        longitude=-180 + (cols + 0.5) * 0.05,
                        split=np.zeros(len(rows)))
         files = {
-            'coarse_drivers_2020.npy': np.broadcast_to(np.float32(1), (360, 720, 12, 16)),
-            'soil_moisture_2020.npy': np.broadcast_to(np.float32(1), (12, 360, 720)),
+            'coarse_drivers_2020.npy': np.broadcast_to(np.float32(1), (360, 720, 12, 15)),
             'chamber_2020.npz': chamber,
         }
-        stats = dict(x_mean=np.zeros(17, dtype=np.float32),
-                     x_std=np.ones(17, dtype=np.float32),
+        stats = dict(x_mean=np.zeros(15, dtype=np.float32),
+                     x_std=np.ones(15, dtype=np.float32),
                      y_mean=np.zeros(12, dtype=np.float32),
                      y_std=np.ones(12, dtype=np.float32))
         with patch('train_residual_downscaler.np.load',

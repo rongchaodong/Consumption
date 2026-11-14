@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from alpha_earth import Base_LSTM
-from config import Config, UNET_CHECKPOINT
+from config import Config, DRIVER_NAMES, UNET_CHECKPOINT
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,23 +32,13 @@ def alphaearth_path(year):
     return AE_DIR / f"AlphaEarth_64D_{year}_0p05deg_mean.vrt"
 
 
-def sample_driver_tile(coarse, soil, latitude, longitude):
-    """Sample matching drivers for native 0.05° pixel centers."""
-    if soil.shape == (12, 360, 720):
-        rows = np.floor((latitude + 90.0) * 2.0).astype(int).clip(0, 359)
-        cols = np.floor((longitude + 180.0) * 2.0).astype(int).clip(0, 719)
-        soil_rows, soil_cols = rows, cols
-    elif soil.shape == (12, 721, 1440):
-        # Retain historical sampling for the original mixed-source cache.
-        rows = np.rint((latitude + 90.0) * 2.0).astype(int).clip(0, 359)
-        cols = np.rint((longitude + 180.0) * 2.0).astype(int).clip(0, 719)
-        soil_rows = np.rint((90.0 - latitude) / 0.25).astype(int).clip(0, 720)
-        soil_cols = np.rint(np.mod(longitude, 360.0) / 0.25).astype(int) % 1440
-    else:
-        raise ValueError(f"Unexpected soil moisture grid: {soil.shape}")
-    drivers = np.empty((len(latitude), len(longitude), 12, 17), dtype=np.float32)
-    drivers[..., :16] = coarse[rows[:, None], cols[None, :]]
-    drivers[..., 16] = soil[:, soil_rows[:, None], soil_cols[None, :]].transpose(1, 2, 0)
+def sample_driver_tile(coarse, latitude, longitude):
+    """Sample all 15 unified 0.5° drivers at native 0.05° pixel centers."""
+    if coarse.shape != (360, 720, 12, len(DRIVER_NAMES)):
+        raise ValueError("Expected all 15 drivers in one array; rebuild the residual cache")
+    rows = np.floor((latitude + 90.0) * 2.0).astype(int).clip(0, 359)
+    cols = np.floor((longitude + 180.0) * 2.0).astype(int).clip(0, 719)
+    drivers = coarse[rows[:, None], cols[None, :]]
     parent_id = rows[:, None] * 720 + cols[None, :]
     return drivers, parent_id
 
@@ -73,7 +63,7 @@ class ConvBlock(nn.Module):
 class ResidualUNetDownscaler(nn.Module):
     def __init__(
         self,
-        drivers_channels=17,
+        drivers_channels=len(DRIVER_NAMES),
         alphaearth_channels=64,
         hidden_channels=64,
         depth=3,
@@ -108,7 +98,7 @@ class ResidualUNetDownscaler(nn.Module):
 
         Args:
             base_hr: Base prediction ``[B,1,H,W]``.
-            drivers_hr: Normalized drivers ``[B,17,H,W]``.
+            drivers_hr: Normalized drivers ``[B,15,H,W]``.
             alphaearth_hr: AlphaEarth raster ``[B,64,H,W]``.
 
         Returns:
@@ -145,19 +135,25 @@ class ResidualTileDataset(Dataset):
                  temporal_split=None, data_dir=None):
         self.year = year
         self.tile_size = tile_size
-        self.data_dir = Path(data_dir) if data_dir is not None else ROOT / "data_processed/residual_005deg"
+        self.data_dir = Path(data_dir) if data_dir is not None else ROOT / "data_processed/residual_005deg_era5"
         self.alphaearth_path = alphaearth_path(year)
         self.coarse = np.load(
             self.data_dir / f"coarse_drivers_{year}.npy", mmap_mode="r"
-        )
-        self.soil = np.load(
-            self.data_dir / f"soil_moisture_{year}.npy", mmap_mode="r"
         )
         stats = normalization if normalization is not None else np.load(self.data_dir / "normalization_all.npz")
         self.x_mean = stats["x_mean"].astype(np.float32)
         self.x_std = stats["x_std"].astype(np.float32)
         self.y_mean = stats["y_mean"].astype(np.float32)
         self.y_std = stats["y_std"].astype(np.float32)
+        if (self.coarse.shape != (360, 720, 12, len(DRIVER_NAMES))
+                or self.x_mean.shape != (len(DRIVER_NAMES),)
+                or self.x_std.shape != (len(DRIVER_NAMES),)):
+            raise ValueError(
+                "Residual cache is not the 15-driver configuration. Rebuild from Consumption/: "
+                f"python code/preprocessing/build_residual_005deg_data.py --output-dir {self.data_dir}"
+            )
+        if "driver_names" in stats:
+            np.testing.assert_array_equal(stats["driver_names"], DRIVER_NAMES)
 
         chamber = np.load(self.data_dir / f"chamber_{year}.npz")
         self.site_indices = np.arange(len(chamber["row"]))
@@ -174,12 +170,10 @@ class ResidualTileDataset(Dataset):
         self.site_labels = chamber["labels"][self.site_indices].astype(np.float32)
         self.site_labels = (self.site_labels - self.y_mean) / self.y_std
 
-        stride = tile_size
-        if self.soil.shape == (12, 360, 720):
-            if tile_size < 10:
-                raise ValueError("ERA5 tiles must contain at least one 10×10 parent cell")
-            # Align ownership to parent boundaries; overlap keeps full parent cells.
-            stride = tile_size // 10 * 10
+        if tile_size < 10:
+            raise ValueError("ERA5 tiles must contain at least one 10×10 parent cell")
+        # Align ownership to parent boundaries; overlap keeps full parent cells.
+        stride = tile_size // 10 * 10
         self.site_origins = np.column_stack([
             np.minimum(self.site_rows // stride * stride, 3600 - tile_size),
             np.minimum(self.site_cols // stride * stride, 7200 - tile_size),
@@ -190,13 +184,8 @@ class ResidualTileDataset(Dataset):
         return len(self.origins)
 
     def site_mask(self, row0, col0):
-        """Assign ERA5 observations to one window; retain legacy overlap behavior."""
-        if self.soil.shape == (12, 360, 720):
-            return np.all(self.site_origins == (row0, col0), axis=1)
-        return (
-            (self.site_rows >= row0) & (self.site_rows < row0 + self.tile_size)
-            & (self.site_cols >= col0) & (self.site_cols < col0 + self.tile_size)
-        )
+        """Assign each observation to exactly one ERA5-aligned window."""
+        return np.all(self.site_origins == (row0, col0), axis=1)
 
     def __getitem__(self, index):
         row0, col0 = self.origins[index]
@@ -206,7 +195,7 @@ class ResidualTileDataset(Dataset):
         lat = 90.0 - (rows + 0.5) * 0.05
         lon = -180.0 + (cols + 0.5) * 0.05
 
-        drivers, parent_id = sample_driver_tile(self.coarse, self.soil, lat, lon)
+        drivers, parent_id = sample_driver_tile(self.coarse, lat, lon)
 
         with rasterio.open(self.alphaearth_path) as source:
             window = Window(col0, row0, size, size)
@@ -408,7 +397,7 @@ def train_residual_downscaler(
             base = base_lstm_for_tiles(base_lstm, drivers)
             batch_size, time, _, height, width = base.shape
             base_2d = base.reshape(batch_size * time, 1, height, width)
-            drivers_2d = drivers.reshape(batch_size * time, 17, height, width)
+            drivers_2d = drivers.reshape(batch_size * time, drivers.shape[2], height, width)
             alphaearth_2d = alphaearth[:, None].expand(-1, time, -1, -1, -1)
             alphaearth_2d = alphaearth_2d.reshape(batch_size * time, 64, height, width)
             labels_2d = labels.reshape(batch_size * time, 1, height, width)
@@ -468,7 +457,7 @@ def main():
     parser.add_argument("--lr", type=float, default=defaults.residual_lr)
     parser.add_argument("--base-checkpoint", type=Path, default=Path(defaults.base_lstm_ckpt))
     parser.add_argument("--checkpoint", type=Path, default=Path(defaults.residual_unet_ckpt))
-    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data_processed/residual_005deg_era5")
     parser.add_argument("--seed", type=int, default=defaults.seed)
     parser.add_argument("--threads", type=int, default=defaults.num_threads)
     parser.add_argument("--check-data", action="store_true", help="Check all-chamber coverage and scaling, then exit")

@@ -1,0 +1,23 @@
+#!/bin/bash -l
+#PBS -N base_ale_new_data_all
+#PBS -A UMCP0052
+#PBS -q develop
+#PBS -l select=1:ncpus=4:mem=8gb:ngpus=1:gpu_type=a100_40gb
+#PBS -l place=pack:shared
+#PBS -l walltime=00:30:00
+#PBS -j oe
+#PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/base_ale_new_data_all.pbs.log
+
+set -euo pipefail
+module load cuda
+export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 MPLBACKEND=Agg
+export MPLCONFIGDIR="${TMPDIR:-/tmp}/uptake-ale-${PBS_JOBID}"
+trap 'rm -rf -- "$MPLCONFIGDIR"' EXIT
+cd /glade/u/home/rdong/uptake/Consumption
+python_bin=/glade/work/rdong/conda-envs/consumption/bin/python
+"$python_bin" -B -u code/training/plot_code/train_base_ale.py \
+    --retrain-base --device cuda --threads 4 \
+    --base-epochs 80 --train-batch-size 8 --lr 0.001 --seed 42 \
+    --batch-size 64 --bins 20 \
+    --base-checkpoint code/model_save/lstm/chamber_all_baseline_ynorm_new_data_all.pth \
+    --output-dir code/training/figure

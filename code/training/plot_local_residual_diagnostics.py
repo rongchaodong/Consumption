@@ -3,6 +3,8 @@
 import argparse
 import calendar
 import csv
+import hashlib
+import json
 from pathlib import Path
 
 import cartopy.crs as ccrs
@@ -27,7 +29,7 @@ from train_residual_downscaler import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = ROOT / "data_processed/residual_005deg"
+DATA_DIR = ROOT / "data_processed/residual_005deg_era5"
 AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 
 CASES = [
@@ -53,6 +55,12 @@ class OpenStreetMap(OSM):
 
 
 def load_models(config, checkpoint):
+    base_path = Path(config.base_lstm_ckpt)
+    if not base_path.is_absolute():
+        base_path = Path(__file__).resolve().parent / base_path
+    metadata = json.loads(Path(checkpoint).with_suffix('.json').read_text())
+    if metadata['base_checkpoint_sha256'] != hashlib.sha256(base_path.read_bytes()).hexdigest():
+        raise ValueError('U-Net was trained with a different Base checkpoint; train the matching U-Net first')
     base = load_base_lstm(config)
     unet = ResidualUNetDownscaler(
         config.input_size,
@@ -76,9 +84,7 @@ def predict_case(case, config, base_model, unet):
         (parent_ids(dataset.site_rows, dataset.site_cols) == target_id)
         & np.isfinite(dataset.site_labels[:, case["month"] - 1])
     )
-    row, col = dataset.site_rows[selected[0]], dataset.site_cols[selected[0]]
-    origin = (min(int(row) // 256 * 256, 3600 - 256),
-              min(int(col) // 256 * 256, 7200 - 256))
+    origin = tuple(dataset.site_origins[selected[0]])
     item = dataset[dataset.origins.index(origin)]
     parent_mask = item["parent_id"].numpy() == target_id
 
@@ -91,7 +97,7 @@ def predict_case(case, config, base_model, unet):
     valid_2d = valid[:, None, None].expand(-1, 12, 1, -1, -1)
     valid_2d = valid_2d.reshape(12, 1, 256, 256)
     base_2d = base_2d.masked_fill(~valid_2d, 0)
-    drivers_2d = drivers.reshape(12, 17, 256, 256)
+    drivers_2d = drivers.reshape(12, config.input_size, 256, 256)
     alphaearth_2d = alphaearth.expand(12, -1, -1, -1)
     final, residual, gate = unet(base_2d, drivers_2d, alphaearth_2d)
 
@@ -138,8 +144,8 @@ def add_grid(axis, extent, target_extent):
     left, right, bottom, top = extent
     target_left, target_right, target_bottom, target_top = target_extent
 
-    coarse_left = np.floor((left - 0.25) / 0.5) * 0.5 + 0.25
-    coarse_bottom = np.floor((bottom - 0.25) / 0.5) * 0.5 + 0.25
+    coarse_left = np.floor(left / 0.5) * 0.5
+    coarse_bottom = np.floor(bottom / 0.5) * 0.5
     for x in np.arange(coarse_left, right + 0.01, 0.5):
         axis.plot(
             [x, x], [bottom, top], color="black", linestyle="--",
@@ -183,7 +189,7 @@ def add_grid(axis, extent, target_extent):
 
 
 def parent_ids(rows, cols):
-    """Match the coarse-parent assignment of the 0.05° driver grid."""
+    """Keep the original regional case boxes; ERA5 drivers use floor indices."""
     lat = 90.0 - (rows + 0.5) * 0.05
     lon = -180.0 + (cols + 0.5) * 0.05
     return np.rint((lat + 90) * 2).astype(int) * 720 + np.rint((lon + 180) * 2).astype(int)
