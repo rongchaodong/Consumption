@@ -8,8 +8,8 @@ import unittest
 import numpy as np
 import torch
 
-from plot_ale import (DRIVER_NAMES, association, categorical_ale, checkpoint_identity, continuous_ale,
-                      predict_targets, quantile_bins)
+from plot_ale import (DRIVER_NAMES, PLOTTED_FEATURES, checkpoint_identity, continuous_ale,
+                      predict_targets, predict_parent_targets, quantile_bins, unet_identity)
 
 
 class SequenceALETests(unittest.TestCase):
@@ -60,15 +60,18 @@ class SequenceALETests(unittest.TestCase):
         curve = continuous_ale(values, lambda x: x + 10, 20)
         np.testing.assert_array_equal(curve['effect'], [0.])
 
-    def test_nominal_transition_pools_both_categories(self):
-        raw = np.zeros((12, len(DRIVER_NAMES)))
-        raw[:, 4] = np.repeat([5., 40.], [4, 8])
-        raw[:, 0] = np.repeat([1., 10.], [4, 8])
-        curve = categorical_ale(raw, 4, list(range(len(DRIVER_NAMES))),
-                                lambda values, selected: values * raw[selected, 0])
-        difference = 35 * raw[:, 0].mean()
-        expected = {5.: -difference * 8 / 12, 40.: difference * 4 / 12}
-        np.testing.assert_allclose(curve['effect'], [expected[x] for x in curve['grid']], atol=1e-12)
+    def test_only_continuous_panels_but_all_model_inputs_retained(self):
+        self.assertEqual(len(DRIVER_NAMES), 15)
+        self.assertEqual(PLOTTED_FEATURES, [0, 1, 2, 3, 5, 6, 9, 10, 11, 12, 13, 14])
+
+    def test_paired_checkpoint_requires_the_current_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unet = Path(directory) / 'unet.pth'
+            unet.write_bytes(b'weights')
+            unet.with_suffix('.json').write_text(json.dumps({'base_checkpoint_sha256': 'current'}))
+            self.assertEqual(unet_identity(unet, 'current')[1], hashlib.sha256(b'weights').hexdigest())
+            with self.assertRaisesRegex(ValueError, 'different Base checkpoint'):
+                unet_identity(unet, 'previous')
 
     def test_monthly_and_static_scope_and_month_specific_flux(self):
         class ToySequence(torch.nn.Module):
@@ -94,20 +97,55 @@ class SequenceALETests(unittest.TestCase):
         np.testing.assert_allclose(static - baseline, static_change * stats['y_std'][months], rtol=1e-5)
         self.assertTrue(torch.equal(inputs, original))
 
-    def test_bins_preserve_labels_sign_and_weighted_mean(self):
+    def test_bins_keep_every_observation_and_both_tails(self):
         precipitation = np.repeat(np.arange(20, dtype=float), 50)
-        observed = np.linspace(-2, 1, len(precipitation))
         edges, membership, counts = quantile_bins(precipitation)
-        curve = association(precipitation, observed, observed + .3, edges)
         self.assertEqual(membership[0], 0)
         self.assertEqual(membership[-1], len(counts) - 1)
-        self.assertEqual(counts.sum(), len(observed))
-        np.testing.assert_array_equal(curve['counts'], counts)
-        np.testing.assert_allclose(curve['predicted'] - curve['observed'], .3)
-        np.testing.assert_allclose(np.average(curve['observed'], weights=counts), observed.mean())
-        selected = precipitation == 0
-        sparse = association(precipitation, observed, observed, edges, selected)
-        self.assertTrue(np.isnan(sparse['observed'][sparse['counts'] == 0]).all())
+        self.assertEqual(counts.sum(), len(precipitation))
+        self.assertEqual((edges[0], edges[-1]), (0., 19.))
+
+    def test_spatial_endpoints_match_full_recomputation_and_keep_context(self):
+        from train_residual_downscaler import base_lstm_for_tiles
+
+        class ToyBase(torch.nn.Module):
+            def forward(self, x):
+                return x, x[:, :, 10] + 2*x[:, :, 0] + x.sum((1, 2))[:, None]
+
+        class ToyUNet(torch.nn.Module):
+            def forward(self, base, drivers, ae):
+                # Spatial means emulate GroupNorm's dependence on the entire window.
+                result = base + .3*drivers[:, 10:11] + ae[:, :1]
+                result = result + drivers.mean((1, 2, 3))[:, None, None, None]
+                return result, result-base, torch.ones_like(base)
+
+        torch.manual_seed(42)
+        drivers = torch.randn(12, 15, 8, 8)
+        parent = torch.zeros(8, 8, dtype=torch.bool)
+        parent[2:4, 3:5] = True
+        sequence = torch.randn(12, 15)
+        ae = torch.randn(64, 8, 8)
+        base_model, unet = ToyBase(), ToyUNet()
+        original = drivers.clone()
+        background = base_lstm_for_tiles(base_model, drivers[None])[0]
+        changes = [(None, 2, None), (10, 2, 3.), (0, 7, -2.)]
+        rows, cols = torch.tensor([2, 3]), torch.tensor([3, 4])
+        actual = predict_parent_targets(base_model, unet, drivers, background, ae,
+                                        parent, sequence, changes, rows, cols)
+        for i, (feature, month, value) in enumerate(changes):
+            changed_sequence = sequence.clone()
+            if feature is not None:
+                if feature < 10:
+                    changed_sequence[:, feature] = value
+                else:
+                    changed_sequence[month, feature] = value
+            full = drivers.clone()
+            full[:, :, parent] = changed_sequence[:, :, None]
+            base = base_lstm_for_tiles(base_model, full[None])[0]
+            final = unet(base[month:month+1], full[month:month+1], ae[None])[0]
+            expected = torch.stack([base[month, 0, rows, cols], final[0, 0, rows, cols]], dim=-1)
+            torch.testing.assert_close(actual[i], expected)
+        torch.testing.assert_close(drivers, original)
 
 
 if __name__ == '__main__':

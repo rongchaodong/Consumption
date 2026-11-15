@@ -82,7 +82,7 @@ def load_sites(data_dir, site_key):
     for split in ("train", "test"):
         xp, yp = (data_dir / f"{split}_data_{suffix}.npy" for suffix in ("x", "y"))
         x, y = np.load(xp, allow_pickle=False), np.load(yp, allow_pickle=False)
-        if x.ndim != 3 or x.shape[1:] != (12, 20) or y.shape != x.shape[:2]:
+        if x.ndim != 3 or x.shape[1:] != (12, 18) or y.shape != x.shape[:2]:
             raise ValueError(f"Unexpected chamber array shapes: {xp}: {x.shape}, {yp}: {y.shape}")
         if not np.isfinite(x).all() or np.isinf(y).any():
             raise ValueError(f"Invalid input or infinite output values in {split} arrays")

@@ -1,29 +1,36 @@
-"""Explain the selected 15-driver, 12-month BiLSTM with first-order ALE.
+"""ALE for the selected 15-driver, 12-month BiLSTM and its residual U-Net.
 
-Each finite chamber monthly label is one equally weighted target. A monthly
-feature changes only at the target month; static features change in all 12
-months. Predictions are read at the target month and converted with that month's
-normalization. Continuous ALE uses empirical quantile bins and local endpoint
-differences, centered over actual sample values. Nominal categories use 1-D MDS
-of other drivers' conditional distributions and pool both endpoint populations
-for adjacent transitions (ALEPlot: https://github.com/cran/ALEPlot).
-The flux-scale version adds the same mean unmodified prediction to each curve;
-it is a first-order response plus a baseline, not a conditional mean or full
-prediction. Precipitation associations use shared quantile bins of observed and
-unmodified predicted flux. All arrays remain in memory; only PDFs are written.
+Only the 12 continuous drivers are plotted; the three categorical inputs remain
+unchanged. Each finite chamber month has equal weight. Monthly interventions
+change the target month only; static interventions change all twelve months.
+
+For a paired comparison, the target 0.5-degree parent receives that chamber's
+annual input sequence (including observed TAIR). Other parents retain cached
+ERA5 inputs. Both endpoints recompute the Base sequence and update BOTH the Base
+map and U-Net driver map inside the valid target parent. The full 256x256 training
+window, its padding/ownership and AlphaEarth background are retained: GroupNorm
+makes cropping or changing the entire window a different experiment. Outputs
+are sampled at the original chamber pixels, in raw physical flux before upland
+multiplication. Duplicate input contexts reuse inference, not observation weights.
+
+ALE uses observed quantile bins, local endpoint differences and empirical
+interpolation centering. The flux-scale version adds each model's own mean
+unmodified prediction; it is not a conditional mean or complete prediction.
+Only the two final PDFs are written; no response arrays or spatial caches.
 """
 import hashlib
 import json
 from pathlib import Path
 
 from common import ROOT, UNITS as FLUX_UNITS, configure_style
-from config import BASE_CHECKPOINT, Config, DRIVER_NAMES
+from config import BASE_CHECKPOINT, UNET_CHECKPOINT, Config, DRIVER_NAMES
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 import torch
 
 CATEGORICAL_DRIVERS = {'cltveg', 'vegetation_type_11', 'climatetype'}
+PLOTTED_FEATURES = [j for j, name in enumerate(DRIVER_NAMES) if name not in CATEGORICAL_DRIVERS]
 DRIVER_LABELS = [
     'Elevation', 'Clay', 'Sand', 'Silt', 'cltveg', 'pH', 'Bulk density',
     'Vegetation type 11', 'Climate type', 'Soil organic carbon', 'Precipitation',
@@ -36,9 +43,8 @@ UNITS = {
     10: r'mm month$^{-1}$', 11: r'W m$^{-2}$', 12: '°C',
     13: 'hPa', 14: r'm$^3$ m$^{-3}$',
 }
-FLUX = r'CH$_4$ flux (mg CH$_4$ m$^{-2}$ day$^{-1}$; negative = uptake)'
-PRECIP = r'Precipitation (mm month$^{-1}$)'
-OBS_COLOR, PRED_COLOR = '#2166ac', '#b2182b'
+MODEL_LABELS = {'base': 'Base BiLSTM', 'unet': 'Base + U-Net'}
+MODEL_COLORS = {'base': '#2166ac', 'unet': '#b2182b'}
 
 
 def quantile_bins(values, bins=20, min_count=40):
@@ -56,10 +62,21 @@ def quantile_bins(values, bins=20, min_count=40):
         edges = np.delete(edges, min(sparse + 1, len(edges) - 2))
 
 
+def center_ale(values, difference, edges, membership, counts):
+    if len(edges) == 1:
+        effect = np.zeros(1)
+    else:
+        local = np.bincount(membership, weights=difference) / counts
+        accumulated = np.r_[0., np.cumsum(local)]
+        effect = accumulated - np.interp(values, edges, accumulated).mean()
+        np.testing.assert_allclose(np.interp(values, edges, effect).mean(), 0, atol=1e-11)
+    return dict(grid=edges, effect=effect, counts=counts, membership=membership)
+
+
 @torch.inference_mode()
 def predict_targets(model, inputs, rows, months, stats, device, batch_size,
                     feature=None, values=None, static=False):
-    """Return physical flux for each paired sequence/target month, without mutation."""
+    """Physical Base flux for paired sequences/months; used before U-Net training."""
     predictions = []
     for start in range(0, len(rows), batch_size):
         stop = start + batch_size
@@ -74,7 +91,6 @@ def predict_targets(model, inputs, rows, months, stats, device, batch_size,
             else:
                 batch[positions, target_months, feature] = changed
         normalized = model(batch)[1][positions, target_months]
-        # y normalization is month-specific, exactly as during training.
         std = torch.as_tensor(stats['y_std'], device=device)[target_months]
         mean = torch.as_tensor(stats['y_mean'], device=device)[target_months]
         predictions.append((normalized * std + mean).cpu().numpy())
@@ -86,71 +102,124 @@ def predict_targets(model, inputs, rows, months, stats, device, batch_size,
 
 def continuous_ale(values, predict, bins):
     edges, membership, counts = quantile_bins(values, bins)
-    if len(edges) == 1:
-        return dict(grid=edges, effect=np.zeros(1), counts=counts, membership=membership)
-    difference = predict(edges[membership + 1]) - predict(edges[membership])
-    local = np.bincount(membership, weights=difference) / counts
-    accumulated = np.r_[0., np.cumsum(local)]
-    effect = accumulated - np.interp(values, edges, accumulated).mean()
-    np.testing.assert_allclose(np.interp(values, edges, effect).mean(), 0, atol=1e-12)
-    return dict(grid=edges, effect=effect, counts=counts, membership=membership)
+    difference = (np.zeros(len(values)) if len(edges) == 1 else
+                  predict(edges[membership + 1]) - predict(edges[membership]))
+    return center_ale(values, difference, edges, membership, counts)
 
 
-def category_order(raw, feature, keep):
-    """ALEPlot similarity ordering: conditional ECDF/relative-frequency distances."""
-    codes = np.unique(raw[:, feature])
-    groups = [raw[:, feature] == code for code in codes]
-    distance = np.zeros((len(codes), len(codes)))
-    for other in keep:
-        if other == feature:
-            continue
-        values = raw[:, other]
-        if DRIVER_NAMES[other] in CATEGORICAL_DRIVERS:
-            levels = np.unique(values)
-            distributions = np.array([[(values[group] == level).mean()
-                                       for level in levels] for group in groups])
-            distance += np.abs(distributions[:, None] - distributions[None, :]).sum(axis=2) / 2
-        else:
-            grid = np.unique(np.quantile(values, np.linspace(0, 1, 100)))
-            distributions = np.array([np.searchsorted(np.sort(values[group]), grid,
-                                                       side='right') / group.sum()
-                                      for group in groups])
-            distance += np.abs(distributions[:, None] - distributions[None, :]).max(axis=2)
-    center = np.eye(len(codes)) - np.ones((len(codes), len(codes))) / len(codes)
-    eigenvalues, eigenvectors = np.linalg.eigh(-0.5 * center @ distance ** 2 @ center)
-    coordinates = eigenvectors[:, -1] * np.sqrt(max(eigenvalues[-1], 0))
-    if coordinates[np.argmax(np.abs(coordinates))] < 0:
-        coordinates = -coordinates
-    return codes[np.argsort(coordinates, kind='stable')]
+@torch.inference_mode()
+def predict_parent_targets(model, unet, drivers, background_base, alphaearth,
+                           parent, sequence, changes, rows, cols):
+    """Normalized [endpoint, site, Base/final] flux, with untouched spatial context.
+
+    Changes contain (feature or None, target month, normalized endpoint value).
+    Input tensors stay unchanged. The sequence replaces the target parent for
+    both models, including the unmodified prediction used for the flux baseline.
+    """
+    months = torch.tensor([month for _, month, _ in changes], device=sequence.device)
+    sequences = sequence[None].expand(len(changes), -1, -1).clone()
+    for i, (feature, month, value) in enumerate(changes):
+        if feature is not None:
+            if feature < 10:
+                sequences[i, :, feature] = value
+            else:
+                sequences[i, month, feature] = value
+    positions = torch.arange(len(changes), device=sequence.device)
+    base_values = model(sequences)[1][positions, months]
+    base_maps = background_base[months].clone()
+    driver_maps = drivers[months].clone()
+    base_maps[:, 0, parent] = base_values[:, None]
+    driver_maps[:, :, parent] = sequences[positions, months, :, None]
+    final = unet(base_maps, driver_maps,
+                 alphaearth[None].expand(len(changes), -1, -1, -1))[0]
+    base_at_sites = base_values[:, None].expand(-1, len(rows))
+    return torch.stack([base_at_sites, final[:, 0, rows, cols]], dim=-1)
 
 
-def categorical_ale(raw, feature, keep, predict):
-    codes = category_order(raw, feature, keep)
-    values = raw[:, feature]
-    counts = np.array([(values == code).sum() for code in codes])
-    local = []
-    for lower, upper in zip(codes[:-1], codes[1:]):
-        selected = np.flatnonzero((values == lower) | (values == upper))
-        # Each transition averages both endpoint populations, as in ALEPlot.
-        local.append((predict(np.full(len(selected), upper), selected)
-                      - predict(np.full(len(selected), lower), selected)).mean())
-    effect = np.r_[0., np.cumsum(local)]
-    effect -= np.average(effect, weights=counts)
-    np.testing.assert_allclose(np.average(effect, weights=counts), 0, atol=1e-12)
-    return dict(grid=codes, effect=effect, counts=counts)
+@torch.inference_mode()
+def paired_ale(model, unet, dataset, stats, config, device, inputs, raw, rows, months):
+    """Stream original annual tiles; accumulate endpoints without saving arrays."""
+    from train_residual_downscaler import ResidualTileDataset, base_lstm_for_tiles
 
-
-def association(precipitation, observed, predicted, edges, selected=None):
-    if selected is None:
-        selected = np.ones(len(precipitation), dtype=bool)
-    membership = np.searchsorted(edges[1:-1], precipitation[selected], side='left')
-    counts = np.bincount(membership, minlength=len(edges) - 1)
-    means = []
-    for values in (precipitation, observed, predicted):
-        total = np.bincount(membership, weights=values[selected], minlength=len(counts))
-        means.append(np.divide(total, counts, out=np.full(len(counts), np.nan), where=counts > 0))
-    assert counts.sum() == selected.sum()
-    return dict(x=means[0], observed=means[1], predicted=means[2], counts=counts, edges=edges)
+    bins = config.get('ale_bins', 20)
+    plans = {j: quantile_bins(raw[:, j], bins) for j in PLOTTED_FEATURES}
+    differences = {j: np.zeros((len(rows), 2), dtype=np.float64) for j in PLOTTED_FEATURES}
+    predictions = np.full((len(rows), 2), np.nan, dtype=np.float64)
+    targets = np.full((len(dataset), 12), -1, dtype=int)
+    targets[rows, months] = np.arange(len(rows))
+    years = np.array([year for _, year in dataset.samples])
+    original = dataset.x_data[:, :, 3:].numpy()
+    batch_size = config.get('ale_unet_batch_size', 4)
+    for year in np.unique(years):
+        indices = np.flatnonzero(years == year)
+        tiles = ResidualTileDataset(int(year), normalization=stats, data_dir=config['driver_dir'])
+        with np.load(tiles.data_dir / f'chamber_{year}.npz') as source:
+            # The cache preserves the same train-then-test order within each year.
+            np.testing.assert_array_equal(source['latitude'].astype(np.float32),
+                                          dataset.x_data[indices, 0, 1].numpy())
+            np.testing.assert_array_equal(source['longitude'].astype(np.float32),
+                                          dataset.x_data[indices, 0, 2].numpy())
+            np.testing.assert_array_equal(source['labels'], dataset.y_data[indices].numpy())
+        for tile_index, (row0, col0) in enumerate(tiles.origins):
+            item = tiles[tile_index]
+            drivers = item['drivers'].to(device)
+            valid = item['valid'].to(device)
+            alphaearth = item['alphaearth'].to(device)
+            parent_ids = item['parent_id'].numpy()
+            background_base = base_lstm_for_tiles(model, drivers[None])[0]
+            background_base = background_base.masked_fill(~valid[None, None], 0)
+            inside = np.flatnonzero(tiles.site_mask(row0, col0))
+            groups = {}
+            for site in inside:
+                sequence_index = indices[site]
+                r, c = tiles.site_rows[site] - row0, tiles.site_cols[site] - col0
+                if not bool(valid[r, c]):
+                    raise ValueError(f'ALE chamber pixel lacks valid drivers/AE: {year}, site {site}')
+                key = (int(parent_ids[r, c]), original[sequence_index].tobytes())
+                groups.setdefault(key, []).append(site)
+            for (parent_id, _), sites in groups.items():
+                source_rows = indices[sites]
+                pixel_rows = torch.as_tensor(tiles.site_rows[sites] - row0, dtype=torch.long, device=device)
+                pixel_cols = torch.as_tensor(tiles.site_cols[sites] - col0, dtype=torch.long, device=device)
+                parent = (item['parent_id'].to(device) == parent_id) & valid
+                observed_months = np.flatnonzero((targets[source_rows] >= 0).any(axis=0))
+                representative = source_rows[0]
+                sequence = inputs[representative].to(device)
+                # Each specification is (feature, sign, month, physical endpoint).
+                specifications = [(None, 0, int(m), None) for m in observed_months]
+                for feature, (edges, _, _) in plans.items():
+                    if len(edges) == 1:
+                        continue
+                    for month in observed_months:
+                        value = original[representative, month, feature]
+                        membership = np.searchsorted(edges[1:-1], value, side='left')
+                        specifications.extend([(feature, -1, int(month), edges[membership]),
+                                               (feature, 1, int(month), edges[membership + 1])])
+                for start in range(0, len(specifications), batch_size):
+                    part = specifications[start:start + batch_size]
+                    changes = [(feature, month, None if feature is None else
+                                float((value - stats['x_mean'][feature]) / stats['x_std'][feature]))
+                               for feature, _, month, value in part]
+                    result = predict_parent_targets(
+                        model, unet, drivers, background_base, alphaearth, parent,
+                        sequence, changes, pixel_rows, pixel_cols).cpu().numpy().astype(np.float64)
+                    for i, (feature, sign, month, _) in enumerate(part):
+                        selected = targets[source_rows, month] >= 0
+                        target = targets[source_rows[selected], month]
+                        # Convert endpoint differences with the TARGET month's scale.
+                        physical = result[i, selected] * stats['y_std'][month] + stats['y_mean'][month]
+                        if feature is None:
+                            predictions[target] = physical
+                        else:
+                            differences[feature][target] += sign * physical
+            print(f'ALE {year}: tile {tile_index + 1}/{len(tiles)}; '
+                  f'{len(groups)} input contexts; {np.isfinite(predictions[:, 0]).sum()}/{len(rows)} months',
+                  flush=True)
+    if not np.isfinite(predictions).all():
+        raise ValueError('Paired ALE did not cover every finite chamber observation')
+    curves = {j: {name: center_ale(raw[:, j], differences[j][:, k], *plans[j])
+                  for k, name in enumerate(('base', 'unet'))} for j in PLOTTED_FEATURES}
+    return curves, dict(zip(('base', 'unet'), predictions.mean(axis=0)))
 
 
 def save_pdf(fig, name, metadata, output):
@@ -161,144 +230,64 @@ def save_pdf(fig, name, metadata, output):
     return output / name
 
 
-def overview(curves, raw, keep, names, label, metadata, output, baseline=None):
-    reference = 0. if baseline is None else baseline
-    fig, axes = plt.subplots(4, 4, figsize=(13.5, 13.0))
-    for panel, feature in enumerate(keep):
+def overview(curves, raw, label, metadata, output, baselines=None):
+    models = list(curves[PLOTTED_FEATURES[0]])
+    fig, axes = plt.subplots(3, 4, figsize=(13.5, 10.3))
+    for panel, feature in enumerate(PLOTTED_FEATURES):
         ax = axes.flat[panel]
-        curve = curves[feature]
-        categorical = DRIVER_NAMES[feature] in CATEGORICAL_DRIVERS
-        ax.axhline(reference, color='0.45', linewidth=0.8, linestyle='--')
-        if categorical:
-            positions = np.arange(len(curve['grid']))
-            bars = ax.bar(positions, curve['effect'], bottom=reference,
-                          color=OBS_COLOR, width=0.72, alpha=0.85)
-            for bar, count in zip(bars, curve['counts']):
-                if count < 30:
-                    bar.set_hatch('///')
-                    bar.set_edgecolor('0.25')
-                    bar.set_facecolor('0.82')
-            ax.set_xticks(positions, labels=[f'{int(code)}' for code in curve['grid']],
-                          rotation=90 if len(positions) > 8 else 0, fontsize=9)
-            ax.vlines(positions, 0.025, 0.025 + 0.1 * curve['counts'] / curve['counts'].max(),
-                      transform=ax.get_xaxis_transform(), color='0.45', linewidth=2)
-            ax.set_xlabel('Category code (similarity order)', fontsize=10)
-        else:
-            scale = SCALES.get(feature, 1.)
-            ax.plot(curve['grid'] * scale, curve['effect'] + reference, color=OBS_COLOR,
-                    linewidth=1.8, marker='o', markersize=2.5)
-            rug = np.random.default_rng(42).choice(raw[:, feature],
-                                                   min(700, len(raw)), replace=False)
-            ax.plot(rug * scale, np.full(len(rug), 0.035), '|', color='black', alpha=0.12,
-                    transform=ax.get_xaxis_transform(), markersize=7, markeredgewidth=0.5)
-            ax.set_xlabel(f'{DRIVER_LABELS[feature]} ({UNITS[feature]})', fontsize=10)
-            ax.ticklabel_format(style='sci', axis='x', scilimits=(-3, 4), useMathText=True)
-        ax.set_title(f'({chr(97 + panel)}) {names[panel]}', fontsize=15)
-        ax.tick_params(axis='y', labelsize=10)
+        if baselines is None:
+            ax.axhline(0, color='0.5', linewidth=0.8, linestyle='--')
+        for model in models:
+            curve = curves[feature][model]
+            reference = 0. if baselines is None else baselines[model]
+            if baselines is not None:
+                ax.axhline(reference, color=MODEL_COLORS[model], linewidth=0.8, linestyle=':', alpha=.6)
+            ax.plot(curve['grid'] * SCALES.get(feature, 1.), curve['effect'] + reference,
+                    color=MODEL_COLORS[model], linewidth=1.8,
+                    linestyle='-' if model == 'base' else '--',
+                    marker='o' if model == 'base' else 's', markersize=2.5)
+        rug = np.random.default_rng(42).choice(raw[:, feature], min(700, len(raw)), replace=False)
+        ax.plot(rug * SCALES.get(feature, 1.), np.full(len(rug), 0.035), '|',
+                color='black', alpha=0.12, transform=ax.get_xaxis_transform(),
+                markersize=7, markeredgewidth=0.5)
+        ax.set_xlabel(f'{DRIVER_LABELS[feature]} ({UNITS[feature]})', fontsize=10)
+        ax.set_title(f'({chr(97 + panel)}) {DRIVER_NAMES[feature]}', fontsize=15)
+        ax.tick_params(labelsize=10)
+        ax.ticklabel_format(style='sci', axis='x', scilimits=(-3, 4), useMathText=True)
         ax.grid(axis='y', linestyle=':', alpha=0.3)
-        ax.set_box_aspect(1)
-    ax = axes.flat[-1]
-    ax.axis('off')
-    bin_count = max(len(curves[j]['counts']) for j in keep
-                    if DRIVER_NAMES[j] not in CATEGORICAL_DRIVERS)
-    baseline_note = ('' if baseline is None else
-                     f'\n\nMean prediction: {baseline:.3f}\nDashed line: shared baseline')
-    ax.text(0.03, 0.88, f'{label}\n\n{len(raw):,} observed months\nUp to {bin_count} quantile bins'
-            + baseline_note +
-            '\n\nMonthly: target month only\nStatic: all 12 months'
-            '\n\nGrey marks: sample distribution\nCategories: data similarity order'
-            '\nOriginal class codes retained\nHatched categories: n < 30',
-            va='top', fontsize=11, linespacing=1.5 if baseline is None else 1.25)
-    if baseline is None:
-        title = 'Accumulated local effects of all 15 drivers'
-        ylabel = r'Centered ALE (mg CH$_4$ m$^{-2}$ day$^{-1}$; negative = more uptake)'
-        footnote = ('First-order model responses on chamber observations; no causal interpretation. '
-                    'Ph, Bd and SOC displayed in physical units.')
-        name = 'ale_all_drivers.pdf'
-    else:
-        title = 'ALE responses on the CH$_4$ flux scale: all 15 drivers'
-        ylabel = r'Baseline-shifted ALE flux (mg CH$_4$ m$^{-2}$ day$^{-1}$; negative = uptake)'
-        footnote = (f'Flux-scale ALE = centered ALE + mean predicted flux ({baseline:.3f} mg CH₄ m⁻² day⁻¹). '
-                    'Dashed line: shared baseline.\nFirst-order ALE response with a baseline; '
-                    'not a conditional mean or a full model prediction. No causal interpretation.')
+    centered = baselines is None
+    title = 'Accumulated local effects of 12 continuous drivers'
+    ylabel = r'Centered ALE (mg CH$_4$ m$^{-2}$ day$^{-1}$)'
+    footnote = 'Curves centered over the same observed months; grey marks show sample distribution.'
+    name = 'ale_all_drivers.pdf'
+    if not centered:
+        title = 'ALE responses on the CH$_4$ flux scale: 12 continuous drivers'
+        ylabel = r'Baseline-shifted ALE flux (mg CH$_4$ m$^{-2}$ day$^{-1}$)'
+        footnote = 'Centered ALE + each model\'s mean prediction; dotted lines show those means. '
+        footnote += '; '.join(f'{MODEL_LABELS[m]}: {baselines[m]:.3f}' for m in models)
         name = 'ale_all_drivers_flux_scale.pdf'
-        metadata = {**metadata, 'flux_scale_baseline': baseline,
-                    'flux_scale_definition': 'Centered ALE + mean prediction over finite chamber labels; not a conditional mean or full model prediction'}
-    fig.suptitle(title, fontsize=20, y=0.995)
-    fig.supylabel(ylabel, x=0.008, fontsize=14)
-    fig.text(0.52, 0.009, footnote, ha='center', fontsize=11)
-    fig.tight_layout(rect=(0.035, 0.03, 1, 0.97), h_pad=2, w_pad=1.5)
+        metadata = {**metadata, 'flux_scale_baselines': baselines,
+                    'flux_scale_definition': 'Each centered curve + that model mean; not a conditional mean or full prediction'}
+    paired_note = ('AE and full spatial context fixed; target 0.5° parent perturbed. '
+                   if 'unet' in models else '')
+    footnote += '\n' + paired_note + 'Monthly: target month only; static: all 12 months. '
+    footnote += ('\nNegative centered effects = stronger uptake relative to the mean. '
+                 if centered else '\nShifted effects are not conditional means or full predictions; negative = uptake. ')
+    footnote += 'Categorical inputs retained. No causal interpretation.'
+    fig.suptitle(title, fontsize=20, y=.995)
+    fig.legend(handles=[Line2D([], [], color=MODEL_COLORS[m], lw=2,
+                               linestyle='-' if m == 'base' else '--',
+                               marker='o' if m == 'base' else 's', label=MODEL_LABELS[m])
+                        for m in models], loc='upper center', bbox_to_anchor=(.52, .95),
+               ncol=len(models), frameon=False, fontsize=12)
+    fig.text(.52, .898, f'{label} | {len(raw):,} observed months', ha='center', fontsize=11)
+    fig.supylabel(ylabel, x=.008, fontsize=13)
+    fig.text(.52, .005, footnote, ha='center', fontsize=10)
+    fig.tight_layout(rect=(.035, .07, 1, .89), h_pad=1.8, w_pad=1.5)
     return save_pdf(fig, name, metadata, output)
 
 
-def association_panel(ax, count_ax, curve, title, limits):
-    ax.plot(curve['x'], curve['observed'], 'o-', color=OBS_COLOR, linewidth=1.9,
-            markersize=4, markerfacecolor='white', label='Observed mean flux')
-    ax.plot(curve['x'], curve['predicted'], 's-', color=PRED_COLOR, linewidth=1.9,
-            markersize=3.5, markerfacecolor='white', label='Predicted mean flux')
-    dense = curve['counts'] >= 30
-    ax.scatter(curve['x'][dense], curve['observed'][dense], s=16, color=OBS_COLOR, zorder=3)
-    ax.scatter(curve['x'][dense], curve['predicted'][dense], s=12, color=PRED_COLOR, marker='s', zorder=3)
-    ax.axhline(0, color='0.6', linestyle='--', linewidth=0.8)
-    ax.set_title(title, fontsize=14)
-    ax.grid(alpha=0.25, linestyle=':')
-    present = curve['counts'] > 0
-    x = curve['x'][present]
-    gaps = np.diff(x)
-    widths = (0.8 * np.minimum(np.r_[gaps[0], gaps], np.r_[gaps, gaps[-1]])
-              if len(gaps) else np.array([max(abs(x[0]) * .05, 1.)]))
-    if len(gaps):
-        widths = np.minimum(widths, 2 * np.median(gaps))
-    count_ax.bar(x, curve['counts'][present], width=widths,
-                 color='0.68', edgecolor='white', linewidth=0.3)
-    count_ax.set_ylabel('Count', fontsize=10)
-    count_ax.set_xlabel(PRECIP, fontsize=12)
-    count_ax.set_xlim(*limits)
-    count_ax.grid(axis='y', alpha=0.2, linestyle=':')
-    ax.tick_params(labelbottom=False)
-
-
-def plot_associations(overall, grouped, label, metadata, output):
-    # Curves and count bars share bin-mean coordinates; the full tail is retained.
-    maximum = max(np.nanmax(curve['x']) for _, curve in grouped + [('Overall', overall)])
-    limits = (0, maximum * 1.08)
-    fig, (ax, count_ax) = plt.subplots(2, 1, figsize=(8.5, 6.5), sharex=True,
-                                      gridspec_kw={'height_ratios': [3.4, 1], 'hspace': 0.08})
-    association_panel(ax, count_ax, overall, 'Observed vs. predicted precipitation association', limits)
-    ax.set_ylabel(FLUX, fontsize=12)
-    ax.legend(frameon=False, loc='best')
-    ax.text(0.98, 0.04, f'{label}\nAll {overall["counts"].sum():,} observed months; '
-            f'{len(overall["counts"])} quantile bins', transform=ax.transAxes,
-            ha='right', va='bottom', fontsize=10)
-    fig.text(0.5, 0.015, 'Observed association vs. model fitted association; not an independent causal effect.\n'
-             'Points and count bars are at bin mean precipitation; all observations retained.\n'
-             f'Full precipitation range: {overall["edges"][0]:.2f}–{overall["edges"][-1]:.1f} mm/month; all-data training fit.',
-             ha='center', fontsize=10)
-    fig.subplots_adjust(left=0.13, right=0.98, top=0.92, bottom=0.16)
-    paths = [save_pdf(fig, 'precip_observed_vs_predicted_response.pdf', metadata, output)]
-
-    fig, axes = plt.subplots(2, 3, figsize=(13.5, 6.2), sharex=True, sharey='row',
-                             gridspec_kw={'height_ratios': [3.4, 1], 'hspace': 0.08})
-    for column, (title, curve) in enumerate(grouped):
-        association_panel(axes[0, column], axes[1, column], curve, title, limits)
-    axes[0, 0].set_ylabel(FLUX, fontsize=11)
-    for ax in axes[1, 1:]:
-        ax.set_ylabel('')
-    handles = [Line2D([], [], color=OBS_COLOR, marker='o', label='Observed mean flux'),
-               Line2D([], [], color=PRED_COLOR, marker='s', label='Predicted mean flux')]
-    fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, 0.94), ncol=2, frameon=False)
-    fig.suptitle(f'Precipitation association by soil moisture tertile | {label}', fontsize=17, y=1.0)
-    fig.text(0.5, 0.015, 'Global soil moisture tertiles; shared precipitation bins; points are bin means. '
-             'Grey bars: counts at bin mean precipitation.\nOpen symbols: n < 30. '
-             'All observations retained. Observed vs. fitted association; all-data training fit, '
-             'not an independent causal effect.', ha='center', fontsize=10)
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.82, bottom=0.17, wspace=0.17)
-    paths.append(save_pdf(fig, 'precip_observed_vs_predicted_by_soil_moisture.pdf', metadata, output))
-    return paths
-
-
 def checkpoint_identity(checkpoint):
-    """Reject incomplete retraining or metadata from a different checkpoint."""
     checkpoint = Path(checkpoint).resolve()
     training = json.loads(checkpoint.with_suffix('.json').read_text())
     digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
@@ -310,95 +299,91 @@ def checkpoint_identity(checkpoint):
     return training, digest
 
 
+def unet_identity(checkpoint, base_digest):
+    metadata = json.loads(Path(checkpoint).with_suffix('.json').read_text())
+    if metadata['base_checkpoint_sha256'] != base_digest:
+        raise ValueError('U-Net was trained with a different Base checkpoint')
+    return metadata, hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
+
+
 @torch.inference_mode()
-def generate_figures(model, dataset, stats, device, config, checkpoint):
-    """Compute first-order ALE and observed/predicted associations on valid labels."""
+def generate_figures(model, dataset, stats, device, config, checkpoint, unet=None):
+    """Base-only after Base training; paired final plots after U-Net training."""
     checkpoint = Path(checkpoint).resolve()
     training, digest = checkpoint_identity(checkpoint)
-    plt.rcParams.update({'pdf.fonttype': 42, 'axes.unicode_minus': False})
     output = Path(config['output_dir'])
     output.mkdir(parents=True, exist_ok=True)
-    bins = config.get('ale_bins', 20)
-    batch_size = config.get('ale_batch_size', 64)
+    plt.rcParams.update({'pdf.fonttype': 42, 'axes.unicode_minus': False})
     original = dataset.x_data[:, :, 3:].numpy()
-    if original.shape[1:] != (12, len(DRIVER_NAMES)) or not np.isfinite(original).all():
-        raise ValueError('ALE requires finite 12-month, 15-driver inputs')
     np.testing.assert_array_equal(original[:, :, :10], np.repeat(original[:, :1, :10], 12, axis=1))
     rows, months = np.nonzero(np.isfinite(dataset.y_data.numpy()))
     raw = original[rows, months].astype(np.float64)
-    observed = dataset.y_data.numpy()[rows, months].astype(np.float64)
     inputs = torch.stack([dataset[index][0] for index in range(len(dataset))])
     model.eval().requires_grad_(False)
-
-    def predict(values=None, selected=None, feature=None):
-        selected = np.arange(len(rows)) if selected is None else selected
-        return predict_targets(model, inputs, rows[selected], months[selected], stats,
-                               device, batch_size, feature, values,
-                               static=feature is not None and feature < 10)
-
-    predicted = predict()
-    keep = list(range(len(DRIVER_NAMES)))
-    curves = {}
-    for feature, name in enumerate(DRIVER_NAMES):
-        def changed(values, selected=None):
-            return predict(values, selected, feature)
-        curve = (categorical_ale(raw, feature, keep, changed)
-                 if name in CATEGORICAL_DRIVERS else continuous_ale(raw[:, feature], changed, bins))
-        curves[feature] = curve
-        print(f'ALE {name}: {len(curve["counts"])} bins/categories; n={len(rows)}', flush=True)
-    label = f'Seed {training["seed"]}, epoch {training["epochs"]}, 12-month BiLSTM'
-    metadata = dict(
-        checkpoints=dict(base_checkpoint=str(checkpoint), base_checkpoint_sha256=digest),
-        seed=training['seed'], epoch=training['epochs'], sequence_length=12,
-        bidirectional=True, drivers=DRIVER_NAMES, site_years=len(dataset), observed_months=len(rows),
-        units=FLUX_UNITS, ale_bins=bins, label_mask=True,
-        intervention='Monthly: target month only; static: all 12 months; target-month prediction',
-        centering='Empirical mean of linearly interpolated effects; category-count weighted for nominal features',
-        categorical_order='1D MDS of other target-month drivers: KS / total variation',
-        evaluation='All-data training fit; not independent validation or causal effects',
-    )
-    baseline = float(predicted.mean())
-    paths = [overview(curves, raw, keep, DRIVER_NAMES, label, metadata, output),
-             overview(curves, raw, keep, DRIVER_NAMES, label, metadata, output, baseline=baseline)]
-    precipitation = DRIVER_NAMES.index('PREC')
-    moisture = DRIVER_NAMES.index('SM')
-    edges, _, _ = quantile_bins(raw[:, precipitation], bins)
-    overall = association(raw[:, precipitation], observed, predicted, edges)
-    tertiles = np.quantile(raw[:, moisture], [1/3, 2/3])
-    moisture_groups = np.searchsorted(tertiles, raw[:, moisture], side='left')
-    grouped = []
-    for group, name in enumerate(('Low', 'Medium', 'High')):
-        selected = moisture_groups == group
-        curve = association(raw[:, precipitation], observed, predicted, edges, selected)
-        interval = (f'SM ≤ {tertiles[0]:.3f}' if group == 0 else
-                    f'{tertiles[0]:.3f} < SM ≤ {tertiles[1]:.3f}' if group == 1 else
-                    f'SM > {tertiles[1]:.3f}')
-        grouped.append((f'{name} soil moisture (n = {selected.sum():,})\n{interval} m³ m⁻³', curve))
-    paths.extend(plot_associations(overall, grouped, label, metadata, output))
+    checkpoints = dict(base_checkpoint=str(checkpoint), base_checkpoint_sha256=digest)
+    if unet is None:
+        batch_size = config.get('ale_batch_size', 64)
+        def predict(values=None, feature=None):
+            return predict_targets(model, inputs, rows, months, stats, device, batch_size,
+                                   feature, values, static=feature is not None and feature < 10)
+        curves = {j: {'base': continuous_ale(raw[:, j], lambda v, j=j: predict(v, j),
+                                            config.get('ale_bins', 20))}
+                  for j in PLOTTED_FEATURES}
+        baselines = {'base': float(predict().mean())}
+    else:
+        unet.eval().requires_grad_(False)
+        unet_checkpoint = Path(config.get('ale_unet_checkpoint', UNET_CHECKPOINT)).resolve()
+        unet_metadata, unet_digest = unet_identity(unet_checkpoint, digest)
+        checkpoints.update(unet_checkpoint=str(unet_checkpoint), unet_checkpoint_sha256=unet_digest)
+        curves, baselines = paired_ale(model, unet, dataset, stats, config, device, inputs, raw, rows, months)
+    models = list(baselines)
+    label = f'Seed {training["seed"]}, Base epoch {training["epochs"]}, 12-month BiLSTM'
+    if unet is not None:
+        label += f', U-Net epoch {unet_metadata["best_epoch"]}'
+    metadata = dict(checkpoints=checkpoints, seed=training['seed'], epoch=training['epochs'],
+                    sequence_length=12, bidirectional=True, drivers=DRIVER_NAMES,
+                    plotted_drivers=[DRIVER_NAMES[j] for j in PLOTTED_FEATURES],
+                    plotted_models=models, site_years=len(dataset), observed_months=len(rows),
+                    units=FLUX_UNITS, ale_bins=config.get('ale_bins', 20),
+                    intervention='Monthly: target month only; static: all 12 months',
+                    spatial_intervention='Valid target 0.5-degree parent only, full 256x256 training window; AE and other parents fixed',
+                    target_parent_inputs='Chamber annual sequence, including observed TAIR; other parents use cached ERA5',
+                    centering='Empirical interpolation mean, separately for each model',
+                    postprocessing='none; raw model flux before upland fraction',
+                    evaluation='All-data chamber response; not held-out validation or causal effects')
+    paths = [overview(curves, raw, label, metadata, output),
+             overview(curves, raw, label, metadata, output, baselines)]
     assert hashlib.sha256(checkpoint.read_bytes()).hexdigest() == digest
+    if unet is not None:
+        assert hashlib.sha256(unet_checkpoint.read_bytes()).hexdigest() == unet_digest
     return paths
 
 
 def plot_figure(config):
-    """Plot directly from the selected checkpoint and current chamber NPYs."""
     from alpha_earth import Base_LSTM
     from train_base_ale import load_dataset
+    from train_residual_downscaler import ResidualUNetDownscaler
 
-    defaults = Config()
-    torch.set_num_threads(defaults.num_threads)
+    settings = Config()
+    torch.set_num_threads(settings.num_threads)
     device = config.get('device', 'auto')
-    defaults.device = (defaults.device if device == 'auto' else torch.device(device))
+    settings.device = settings.device if device == 'auto' else torch.device(device)
     checkpoint = Path(config.get('ale_base_checkpoint', BASE_CHECKPOINT)).expanduser()
     if not checkpoint.is_absolute():
         checkpoint = ROOT / checkpoint
     _, digest = checkpoint_identity(checkpoint)
-    dataset, stats = load_dataset(defaults, checkpoint.with_suffix('.normalization.npz'))
-    model = Base_LSTM(defaults).to(defaults.device)
-    model.load_state_dict(torch.load(checkpoint, map_location=defaults.device, weights_only=True))
+    dataset, stats = load_dataset(settings, checkpoint.with_suffix('.normalization.npz'))
+    model = Base_LSTM(settings).to(settings.device)
+    model.load_state_dict(torch.load(checkpoint, map_location=settings.device, weights_only=True))
+    unet_checkpoint = Path(config.get('ale_unet_checkpoint', UNET_CHECKPOINT)).resolve()
+    _, unet_digest = unet_identity(unet_checkpoint, digest)
+    unet = ResidualUNetDownscaler(settings.input_size, settings.alphaearth_channels,
+                                settings.residual_hidden, settings.residual_depth).to(settings.device)
+    unet.load_state_dict(torch.load(unet_checkpoint, map_location=settings.device, weights_only=True))
     assert hashlib.sha256(checkpoint.read_bytes()).hexdigest() == digest
+    assert hashlib.sha256(unet_checkpoint.read_bytes()).hexdigest() == unet_digest
     configure_style(config.get('font_dir'))
-    plt.rcParams.update({'pdf.fonttype': 42, 'axes.unicode_minus': False})
-    return generate_figures(model, dataset, stats, defaults.device, config, checkpoint)
+    return generate_figures(model, dataset, stats, settings.device, config, checkpoint, unet)
 
 
 if __name__ == '__main__':

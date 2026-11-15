@@ -1,6 +1,8 @@
 """Check monthly products, ERA5 parent grids, and unique observation windows."""
 
 from contextlib import ExitStack
+import calendar
+import shutil
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -48,6 +50,37 @@ class MonthlyProductTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 production.process_monthly_tile(self.months, np.full((2, 3), bad), self.valid)
 
+    def test_annual_uptake_uses_actual_days_native_area_and_signed_flux(self):
+        transform = from_origin(-180, 90, 90, 90)
+        monthly = np.zeros((12, 2, 2), np.float32)
+        monthly[:, 0, 0] = -2
+        monthly[:, 0, 1] = 1  # Emission offsets uptake, rather than being discarded.
+        monthly[:, 1, 0] = np.nan
+        monthly[:, 1, 1] = -1
+        monthly[1, 1, 1] = -5
+        cell_area = np.pi/2 * 6371000.**2
+        for year in (2019, 2020):
+            days = np.array([calendar.monthrange(year, m)[1] for m in range(1, 13)])
+            expected = (2*days.sum()+4*days[1])*cell_area*1e-15
+            self.assertAlmostEqual(production.uptake_budget(monthly, transform, year), expected)
+            mean_times_year = -np.nansum(monthly.mean(0))*days.sum()*cell_area*1e-15
+            self.assertNotAlmostEqual(expected, mean_times_year)
+        monthly[0, 0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, 'common finite footprint'):
+            production.uptake_budget(monthly, transform, 2020)
+
+    def test_reproducibility_check_rejects_changed_predictions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old = self.write_products(directory)['base']
+            regenerated = Path(directory) / 'regenerated.tif'
+            shutil.copyfile(old, regenerated)
+            self.assertEqual(production.verify_same_predictions(old, regenerated), 0.)
+            with rasterio.open(regenerated, 'r+') as target:
+                values = target.read(1, window=Window(0, 0, 1, 1))
+                target.write(values + 1, 1, window=Window(0, 0, 1, 1))
+            with self.assertRaises(AssertionError):
+                production.verify_same_predictions(old, regenerated)
+
     def test_twelve_bands_chronology_and_unwritten_ocean_is_nan(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = self.write_products(directory)
@@ -77,6 +110,9 @@ class MonthlyProductTests(unittest.TestCase):
                     self.assertEqual(source.count, 1)
                     self.assertEqual(source.tags()['temporal_resolution'], 'annual')
                     self.assertEqual(source.tags()['base_checkpoint'], str(production.BASE_CHECKPOINT.resolve()))
+                    self.assertEqual(source.tags()['budget_method'], production.BUDGET_METHOD)
+                    self.assertEqual(source.tags()['budget_days'], '366')
+                    self.assertTrue(np.isfinite(float(source.tags()['net_uptake_tg_ch4_year'])))
                     np.testing.assert_array_equal(source.read(1, window=Window(0, 0, 3, 2)),
                                                   self.expected.mean(axis=0))
 

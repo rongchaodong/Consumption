@@ -33,6 +33,28 @@ AE_DIR = ROOT / "Dataset/AlphaEarthEmbedding"
 STATIC_AE = AE_DIR / "AlphaEarth_64D_2017_2025_0p05deg_temporal_mean.tif"
 FLUX_UNITS = "mg CH4 m-2 day-1"
 PRODUCT_PREFIXES = {"base": "05deg_base", "unet": "005deg_residual"}
+BUDGET_METHOD = "Signed monthly daily flux x actual month days x native spherical cell area; R=6371000 m; mg to Tg=1e-15"
+
+
+def uptake_budget(monthly, transform, year):
+    """Annual net uptake in Tg CH4; retain emissions and the native finite mask."""
+    monthly = np.asarray(monthly, dtype=np.float64)
+    support = np.isfinite(monthly).all(axis=0)
+    if (monthly.shape[0] != 12 or np.isinf(monthly).any()
+            or not np.array_equal(np.isfinite(monthly), np.broadcast_to(support, monthly.shape))):
+        raise ValueError("Annual uptake requires 12 months on one common finite footprint")
+    latitude_edges = transform.f + np.arange(monthly.shape[1] + 1) * transform.e
+    row_area = (6371000.0**2 * np.abs(np.diff(np.sin(np.deg2rad(latitude_edges))))
+                * np.deg2rad(abs(transform.a)))
+    days = np.array([calendar.monthrange(year, m)[1] for m in range(1, 13)])
+    annual_flux = np.where(support, monthly, 0) * days[:, None, None]
+    return -float(np.sum(annual_flux * row_area[None, :, None], dtype=np.float64) * 1e-15)
+
+
+def budget_tags(year, total, valid_cells):
+    return dict(net_uptake_tg_ch4_year=float(total), budget_method=BUDGET_METHOD,
+                budget_days=366 if calendar.isleap(year) else 365,
+                budget_valid_cells=int(valid_cells))
 
 
 def alphaearth_path(year):
@@ -171,34 +193,58 @@ def validate_monthly_product(path, year, expected_shape=None, expected_valid=Non
     return valid_cells
 
 
+def verify_same_predictions(previous, regenerated):
+    """Check an explicitly requested reproducibility run before publishing it."""
+    maximum = 0.0
+    with rasterio.open(previous) as old, rasterio.open(regenerated) as new:
+        if (old.shape, old.count, old.crs, old.transform) != (new.shape, new.count, new.crs, new.transform):
+            raise ValueError(f"Regenerated product grid differs: {previous}")
+        for key in ('base_checkpoint_sha256', 'unet_checkpoint_sha256', 'postprocessing_formula'):
+            if old.tags().get(key) != new.tags().get(key):
+                raise ValueError(f"Reproducibility check requires matching model sources: {previous}: {key}")
+        for _, window in new.block_windows(1):
+            before, after = old.read(window=window), new.read(window=window)
+            np.testing.assert_allclose(after, before, rtol=1e-5, atol=2e-6, equal_nan=True)
+            finite = np.isfinite(before)
+            if finite.any():
+                maximum = max(maximum, float(np.max(np.abs(after[finite] - before[finite]))))
+    print(f"Reproducibility verified {previous.name}: max pixel difference={maximum:.9g}", flush=True)
+    return maximum
+
+
 def write_yearly_products(year, paths, output_dir, plots=True):
-    """Optionally derive equal-month annual TIFFs and PNGs from monthly products."""
+    """Keep equal-month map values; ALWAYS integrate monthly uptake with actual days."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    maps = {}
+    maps, totals = {}, {}
     for name, path in paths.items():
         with rasterio.open(path) as source:
             values = np.full(source.shape, np.nan, dtype=np.float32)
+            total = 0.0
             for row in range(0, source.height, 128):
                 window = Window(0, row, source.width, min(128, source.height - row))
-                values[row:row + int(window.height)] = source.read(window=window).mean(axis=0)
+                monthly = source.read(window=window)
+                values[row:row + int(window.height)] = monthly.mean(axis=0)
+                total += uptake_budget(monthly, source.window_transform(window), year)
             crs, transform, tags = source.crs, source.transform, source.tags()
         maps[name] = values
+        totals[name] = total
         target_path = output_dir / f"{PRODUCT_PREFIXES[name]}_{year}_yearly.tif"
         save_geotiff(target_path, values, crs, transform)
         with rasterio.open(target_path, "r+") as target:
             target.update_tags(**{**tags, "year": str(year), "units": FLUX_UNITS,
                                "temporal_resolution": "annual", "band_order": "annual mean",
                                "temporal_aggregation": "arithmetic mean of 12 monthly bands",
-                               "monthly_source": str(path.resolve())})
+                               "monthly_source": str(path.resolve()),
+                               **budget_tags(year, total, np.isfinite(values).sum())})
     if not plots:
         return
     finite_values = np.concatenate([a[np.isfinite(a)] for a in maps.values()])
     vmin, vmax = np.percentile(finite_values, [2, 98])
     for name, values in maps.items():
-        plot_map(values, f"Global CH4 Flux - {year} | {name} | Upland adjusted annual mean",
-                 output_dir / f"{PRODUCT_PREFIXES[name]}_{year}_yearly.png", vmin, vmax)
-    print(f"Yearly TIFFs and PNGs saved in {output_dir}", flush=True)
+        plot_map(values, f"Global CH4 Flux - {year} | {name}\nAnnual net uptake: {totals[name]:.2f} Tg CH₄ yr⁻¹",
+                 output_dir / f"{PRODUCT_PREFIXES[name]}_{year}_yearly.pdf", vmin, vmax)
+    print(f"Yearly TIFFs and annotated PDFs saved in {output_dir}", flush=True)
 
 
 def tile_starts(size, tile_size, stride=None):
@@ -211,7 +257,7 @@ def tile_starts(size, tile_size, stride=None):
 def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
              yearly=False, yearly_output_dir=YEARLY_DIR, skip_existing=False, data_dir=None,
              base_checkpoint=None, unet_checkpoint=None, unprocessed_base=False,
-             no_yearly_plots=False, overwrite=False):
+             no_yearly_plots=False, overwrite=False, verify_existing=False):
     base_checkpoint = Path(base_checkpoint or BASE_CHECKPOINT).resolve()
     unet_checkpoint = Path(unet_checkpoint or UNET_CHECKPOINT).resolve()
     output_dir = Path(output_dir)
@@ -291,6 +337,7 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
     staged = {name: staging_dir / path.name for name, path in paths.items()}
     mask_year = clamp_mask_year(year)
     raw_valid_cells = 0
+    raw_total = 0.0
     product_valid_cells = {name: 0 for name in paths}
     with ExitStack() as stack:
         stack.enter_context(rasterio.Env(GDAL_CACHEMAX=256 * 1024**2))
@@ -373,6 +420,11 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
                 }
                 window = Window(col_write0, row_write0,
                                 col_write1 - col_write0, row_write1 - row_write0)
+                if yearly:
+                    raw = monthly["unet"].copy()
+                    raw[:, ~valid] = np.nan
+                    raw_local = raw[(slice(None), *local)]
+                    raw_total += uptake_budget(raw_local, rasterio.windows.transform(window, grid.transform), year)
                 for name, values in monthly.items():
                     processed = name != "base" or not unprocessed_base
                     adjusted = process_monthly_tile(values, fraction if processed else np.ones_like(fraction), valid)
@@ -385,8 +437,14 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
             print(f"{year}: row tile {row_index + 1}/{len(row_starts)}; "
                   f"raw={raw_valid_cells:,}; processed={product_valid_cells['unet']:,} cells/month", flush=True)
 
+    if yearly:
+        with rasterio.open(raw_yearly_staged, "r+") as source:
+            source.update_tags(**budget_tags(year, raw_total, raw_valid_cells))
     for name, path in staged.items():
         validate_monthly_product(path, year, expected_shape=(height, width), expected_valid=product_valid_cells[name])
+    if verify_existing:
+        for name, path in staged.items():
+            verify_same_predictions(paths[name], path)
     for name, path in staged.items():
         path.replace(paths[name])
     print(f"Completed {year}: " + ", ".join(str(path) for path in paths.values()), flush=True)
@@ -407,7 +465,7 @@ def main():
     parser.add_argument("--unprocessed-base", action="store_true", help="Keep Base monthly products in raw physical units")
     parser.add_argument("--upland-fraction", type=Path, default=UPLAND_PATH)
     parser.add_argument("--yearly", action="store_true",
-                        help="Also derive annual mean TIFFs and PNGs from the monthly products")
+                        help="Also derive annual TIFFs and PDFs with mandatory annual uptake")
     parser.add_argument("--yearly-output-dir", type=Path, default=YEARLY_DIR)
     parser.add_argument("--no-yearly-plots", action="store_true", help="Write annual TIFFs without legacy previews")
     existing = parser.add_mutually_exclusive_group()
@@ -415,6 +473,8 @@ def main():
                           help="Validate and skip years whose two monthly TIFFs already exist")
     existing.add_argument("--overwrite", action="store_true",
                           help="Recompute products and replace existing files after successful validation")
+    parser.add_argument("--verify-existing", action="store_true",
+                        help="Compare regenerated monthly pixels with existing products before replacing them")
     # Retain the explicit legacy annual postprocessing entry point for existing PBS scripts.
     parser.add_argument("--use-upland-mask", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--postprocess-existing", action="store_true", help=argparse.SUPPRESS)
@@ -434,7 +494,7 @@ def main():
         run_unet(year, args.output_dir, args.upland_fraction,
                  args.yearly, args.yearly_output_dir, args.skip_existing, args.data_dir,
                  args.base_checkpoint, args.unet_checkpoint, args.unprocessed_base,
-                 args.no_yearly_plots, args.overwrite)
+                 args.no_yearly_plots, args.overwrite, args.verify_existing)
 
 
 if __name__ == "__main__":

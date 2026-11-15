@@ -1,6 +1,8 @@
-"""Draw annual Base/raw U-Net/upland-adjusted U-Net maps from annual TIFFs."""
+"""Draw annual PDFs with mandatory, calendar-integrated net uptake totals."""
 import argparse
+import calendar
 import hashlib
+import json
 from pathlib import Path
 
 import cartopy.crs as ccrs
@@ -10,7 +12,8 @@ import numpy as np
 import rasterio
 
 from common import (FLUX_LABEL, UNITS, cached_coastline, configure_style,
-                    flux_cmap, load_config, save_figure, signature)
+                    flux_cmap, load_config, signature)
+from extrapolation_005deg import BUDGET_METHOD
 
 
 MAPS = (
@@ -43,14 +46,28 @@ def read_yearly(path, year, checkpoints, unet, processed):
     return values, lon_edges, lat_edges, tags
 
 
+def annual_uptake(year, source, values, tags):
+    """A complete annual budget is mandatory; never draw an unannotated map."""
+    required = ('net_uptake_tg_ch4_year', 'budget_days', 'budget_valid_cells')
+    if tags.get('budget_method') != BUDGET_METHOD or any(key not in tags for key in required):
+        raise ValueError(f"Annual uptake is missing: {source}. Regenerate with extrapolate_monthly_product.pbs")
+    total = float(tags['net_uptake_tg_ch4_year'])
+    valid_cells = int(np.isfinite(values).sum())
+    if (not np.isfinite(total) or not valid_cells or int(tags['budget_valid_cells']) != valid_cells
+            or int(tags['budget_days']) != (366 if calendar.isleap(year) else 365)):
+        raise ValueError(f'Annual uptake is invalid or has a different footprint: {source}')
+    return total
+
+
 def plot_year(year, yearly_dir, config, checkpoints, coastline):
     paths = []
     for filename, stem, title, unet, processed in MAPS:
         source = yearly_dir / filename.format(year=year)
         values, lon_edges, lat_edges, tags = read_yearly(
             source, year, checkpoints, unet, processed)
+        total = annual_uptake(year, source, values, tags)
         fig, axis = plt.subplots(figsize=(10, 5.5), subplot_kw={"projection": ccrs.Robinson()})
-        fig.subplots_adjust(left=0.015, right=0.985, top=0.92, bottom=0.17)
+        fig.subplots_adjust(left=0.015, right=0.985, top=0.86, bottom=0.17)
         axis.set_global()
         axis.set_facecolor("0.92")
         cmap = flux_cmap()
@@ -65,7 +82,8 @@ def plot_year(year, yearly_dir, config, checkpoints, coastline):
                 rasterized=True)
         axis.add_geometries(coastline, ccrs.PlateCarree(), facecolor="none",
                             edgecolor="0.25", linewidth=0.35)
-        axis.set_title(f"{year} annual mean soil methane flux | {title}", fontsize=18, pad=12)
+        axis.set_title(f"{year} annual mean soil methane flux | {title}\n"
+                       f"Annual net uptake: {total:.2f} Tg CH₄ yr⁻¹", fontsize=16, pad=12)
         color_axis = fig.add_axes([0.23, 0.085, 0.54, 0.025])
         bar = fig.colorbar(image, cax=color_axis, orientation="horizontal", extend="both")
         bar.set_label(FLUX_LABEL, fontsize=13)
@@ -74,8 +92,18 @@ def plot_year(year, yearly_dir, config, checkpoints, coastline):
                         source_metadata=tags, checkpoints=checkpoints,
                         color_limits=config["global_limits"],
                         temporal_aggregation="arithmetic mean of 12 monthly mean daily fluxes",
-                        postprocessing_formula=tags["postprocessing_formula"])
-        paths.extend(save_figure(fig, stem.format(year=year), config, metadata))
+                        postprocessing_formula=tags["postprocessing_formula"],
+                        net_uptake_tg_ch4_year=total, budget_method=BUDGET_METHOD)
+        output = config['output_dir'] / f'{stem.format(year=year)}.pdf'
+        temporary = output.with_suffix('.part.pdf')
+        fig.savefig(temporary, bbox_inches='tight', pad_inches=.05,
+                    metadata={'Title': output.stem, 'Subject': json.dumps(metadata)})
+        plt.close(fig)
+        temporary.replace(output)
+        for suffix in ('.json', '.png'):
+            output.with_suffix(suffix).unlink(missing_ok=True)
+        paths.append(output)
+        print(f'Saved {output}; annual net uptake = {total:.9f} Tg CH4/yr', flush=True)
     return paths
 
 
@@ -88,7 +116,9 @@ def main():
     parser.add_argument("--unet-checkpoint", type=Path, required=True)
     parser.add_argument("--font-dir", type=Path)
     args = parser.parse_args()
-    config = load_config(output_dir=args.output_dir)
+    config = load_config()
+    config['output_dir'] = args.output_dir.resolve()
+    config['output_dir'].mkdir(parents=True, exist_ok=True)
     configure_style(args.font_dir)
     checkpoints = {}
     for name in ("base", "unet"):

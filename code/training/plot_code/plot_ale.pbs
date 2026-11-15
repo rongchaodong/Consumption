@@ -1,9 +1,9 @@
 #!/bin/bash -l
-#PBS -N ale_base_005deg
+#PBS -N ale_base_unet
 #PBS -A UMCP0052
 #PBS -q main
 #PBS -l select=1:ncpus=8:mem=32gb:ngpus=1:gpu_type=a100_40gb
-#PBS -l walltime=01:00:00
+#PBS -l walltime=12:00:00
 #PBS -j oe
 #PBS -o /glade/u/home/rdong/uptake/Consumption/code/training/log/ale_base_005deg.pbs.log
 

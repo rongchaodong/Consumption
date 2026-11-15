@@ -1,4 +1,5 @@
 """Verify the completed figure artifacts and their seed42 model provenance."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -32,17 +33,15 @@ def verify():
     for record in (global_data, regional):
         assert record["checkpoints"] == expected
     ale_names = ('ale_all_drivers.pdf',
-                 'ale_all_drivers_flux_scale.pdf',
-                 'precip_observed_vs_predicted_response.pdf',
-                 'precip_observed_vs_predicted_by_soil_moisture.pdf')
+                 'ale_all_drivers_flux_scale.pdf')
     for name in ale_names:
         info = subprocess.check_output(['pdfinfo', str(output / name)], text=True)
         subject = next(line.split(':', 1)[1].strip() for line in info.splitlines()
                        if line.startswith('Subject:'))
         record = json.loads(subject)
-        assert record['checkpoints'] == {key: value for key, value in expected.items()
-                                         if key.startswith('base_')}
+        assert record['checkpoints'] == expected
         assert len(record['drivers']) == 15 and record['sequence_length'] == 12
+        assert len(record['plotted_drivers']) == 12 and record['plotted_models'] == ['base', 'unet']
         assert record['bidirectional'] and record['epoch'] == 80 and record['seed'] == 42
     for case in high["cases"]:
         assert case["inference"]["identity"]["checkpoints"] == expected
@@ -108,5 +107,38 @@ def verify():
     print(json.dumps(summary, indent=2), flush=True)
 
 
+def verify_yearly(years=None):
+    """Check final annual PDFs, visible totals, masks, units and model sources."""
+    from plot_yearly_maps import MAPS, read_yearly, annual_uptake
+
+    training = Path(__file__).resolve().parent.parent
+    yearly_dir = training / 'figure/cache/yearly'
+    output = training / 'figure/yearly_maps'
+    checkpoints = selected_checkpoints()
+    checked = 0
+    for year in range(1979, 2026) if years is None else years:
+        for name, stem, _, unet, processed in MAPS:
+            source = yearly_dir / name.format(year=year)
+            values, _, _, tags = read_yearly(source, year, checkpoints, unet, processed)
+            total = annual_uptake(year, source, values, tags)
+            pdf = output / f'{stem.format(year=year)}.pdf'
+            text = ' '.join(subprocess.check_output(['pdftotext', str(pdf), '-'], text=True).split())
+            assert f'Annual net uptake: {total:.2f} Tg' in text, pdf
+            info = subprocess.check_output(['pdfinfo', str(pdf)], text=True)
+            subject = next(line.split(':', 1)[1].strip() for line in info.splitlines()
+                           if line.startswith('Subject:'))
+            metadata = json.loads(subject)
+            assert metadata['checkpoints'] == checkpoints, pdf
+            assert metadata['net_uptake_tg_ch4_year'] == total, pdf
+            assert not pdf.with_suffix('.png').exists() and not pdf.with_suffix('.json').exists(), pdf
+            print(f'PASS {pdf.name}: annual net uptake = {total:.9f} Tg CH4/yr', flush=True)
+            checked += 1
+    print(f'PASS all {checked} annual PDFs: visible mandatory uptake, latest models, no PNG/JSON sidecars.', flush=True)
+
+
 if __name__ == "__main__":
-    verify()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--yearly-only', action='store_true')
+    parser.add_argument('--years', type=int, nargs='+')
+    args = parser.parse_args()
+    verify_yearly(args.years) if args.yearly_only else verify()

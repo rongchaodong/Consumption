@@ -40,6 +40,11 @@ def require_selected_checkpoints(tags, final=True):
     for key, value in expected.items():
         if tags.get(key) != value:
             raise ValueError(f"Refusing a different model version: {key}={tags.get(key)!r}; expected {value!r}")
+    # A retrained model keeps its filename, so the TIFF must match its contents too.
+    for key, value in expected.items():
+        digest = hashlib.sha256(Path(value).read_bytes()).hexdigest()
+        if tags.get(f"{key}_sha256") != digest:
+            raise ValueError(f"Product uses different checkpoint contents: {key}; regenerate the monthly products")
 
 
 def load_config(path=None, output_dir=None):

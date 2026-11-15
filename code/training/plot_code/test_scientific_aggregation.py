@@ -1,9 +1,12 @@
 """Small numerical checks for the scientific conversions introduced here."""
 import unittest
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
+from matplotlib.axes import Axes
 
 import numpy as np
 
@@ -63,6 +66,22 @@ class ScientificAggregationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_selected_checkpoints({"base_checkpoint": "old.pth", "unet_checkpoint": "old_unet.pth"})
 
+    def test_same_checkpoint_path_rejects_products_from_previous_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base, unet = [Path(directory) / name for name in ('base.pth', 'unet.pth')]
+            base.write_bytes(b'current base')
+            unet.write_bytes(b'current unet')
+            tags = {}
+            for name, path in (('base', base), ('unet', unet)):
+                tags[f'{name}_checkpoint'] = str(path)
+                tags[f'{name}_checkpoint_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            with patch('config.BASE_CHECKPOINT', base), patch('config.UNET_CHECKPOINT', unet):
+                require_selected_checkpoints(tags)
+                for name in ('base', 'unet'):
+                    stale = {**tags, f'{name}_checkpoint_sha256': 'previous weights'}
+                    with self.assertRaisesRegex(ValueError, 'different checkpoint contents'):
+                        require_selected_checkpoints(stale)
+
     def test_native_inference_rejects_unet_from_previous_base(self):
         from plot_local_residual_diagnostics import load_models
 
@@ -73,6 +92,41 @@ class ScientificAggregationTests(unittest.TestCase):
             unet.with_suffix('.json').write_text(json.dumps({'base_checkpoint_sha256': 'previous base'}))
             with self.assertRaisesRegex(ValueError, 'different Base checkpoint'):
                 load_models(SimpleNamespace(base_lstm_ckpt=str(base)), unet)
+
+    def test_yearly_maps_always_show_uptake_and_write_only_pdf(self):
+        import rasterio
+        from rasterio.transform import from_origin
+        import plot_yearly_maps as yearly
+        from extrapolation_005deg import budget_tags
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            annual = root/'annual'; annual.mkdir()
+            output = root/'figures'; output.mkdir()
+            checkpoints = dict(base_checkpoint='base.pth', base_checkpoint_sha256='base-hash',
+                               unet_checkpoint='unet.pth', unet_checkpoint_sha256='unet-hash')
+            for name, _, _, _, processed in yearly.MAPS:
+                with rasterio.open(annual/name.format(year=2020), 'w', driver='GTiff',
+                                   height=2, width=2, count=1, dtype='float32', crs='EPSG:4326',
+                                   transform=from_origin(0, 1, .05, .05), nodata=np.nan) as target:
+                    target.write(-np.ones((2, 2), np.float32), 1)
+                    target.update_tags(**checkpoints, year='2020', units=yearly.UNITS,
+                        postprocessing_formula='monthly_physical_flux * annual_upland_fraction' if processed else 'none',
+                        **budget_tags(2020, 2.5, 4))
+            titles = []
+            original = Axes.set_title
+            def title(axis, label, *args, **kwargs):
+                titles.append(label)
+                return original(axis, label, *args, **kwargs)
+            with patch.object(Axes, 'set_title', new=title):
+                paths = yearly.plot_year(2020, annual, dict(output_dir=output, global_limits=[-4, 1]),
+                                         checkpoints, [])
+            self.assertEqual(len(paths), 3)
+            self.assertTrue(all('Annual net uptake: 2.50 Tg CH₄ yr⁻¹' in value for value in titles))
+            self.assertEqual(len(titles), 3)
+            self.assertEqual({p.suffix for p in output.iterdir()}, {'.pdf'})
+            with self.assertRaisesRegex(ValueError, 'Annual uptake is missing'):
+                yearly.annual_uptake(2020, annual/'missing.tif', -np.ones((2, 2)), {})
 
 
 if __name__ == "__main__":

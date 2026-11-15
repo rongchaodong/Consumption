@@ -28,5 +28,6 @@
   "month": 7,
   "dpi": 300,
   "ale_bins": 20,
-  "ale_batch_size": 64
+  "ale_batch_size": 64,
+  "ale_unet_batch_size": 4
 }
