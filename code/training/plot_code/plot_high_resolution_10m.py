@@ -126,6 +126,27 @@ def local_upland(config, year, shape, transform, crs, prefix):
     return target, metadata
 
 
+def local_aridity(config, shape, transform, crs, prefix):
+    """Transfer the existing 0.05° fraction without inventing finer AI detail."""
+    from upland_postprocessing import aridity_metadata
+
+    metadata = aridity_metadata(config["aridity_path"])
+    fraction = np.full(shape, np.nan, dtype=np.float32)
+    with rasterio.open(config["aridity_path"]) as source:
+        reproject(rasterio.band(source, 1), fraction,
+                  src_transform=source.transform, src_crs=source.crs, src_nodata=source.nodata,
+                  dst_transform=transform, dst_crs=crs, dst_nodata=np.nan,
+                  resampling=Resampling.nearest, num_threads=2)
+    metadata["resampling"] = "Nearest 0.05 degree static fraction on the native 10 m grid; no finer aridity information"
+    path = config["cache_dir"] / f"{prefix}_aridity_fraction.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=shape[1], height=shape[0], count=1,
+                       dtype="float32", crs=crs, transform=transform, nodata=np.nan, compress="deflate") as output:
+        output.write(fraction, 1)
+        output.update_tags(**metadata, units="1")
+    metadata["native_fraction_raster"] = str(path)
+    return fraction, metadata
+
+
 def load_case(config, slug, year):
     from plot_local_10m_unet import CASES
     from prepare_native_10m import prepare_case
@@ -158,16 +179,19 @@ def load_case(config, slug, year):
             print(f"Omitting postprocessing: {error}", flush=True)
         else:
             from upland_postprocessing import multiply_upland
-            values["processed"] = multiply_upland(values["final"], fraction)
+            aridity, aridity_metadata = local_aridity(config, shape, transform, crs, prefix)
+            values["processed"] = multiply_upland(multiply_upland(values["final"], fraction), aridity)
             metadata["gwl"] = gwl_metadata
+            metadata["aridity"] = aridity_metadata
             path = config["cache_dir"] / f"{prefix}_postprocessed.tif"
             with rasterio.open(path, "w", driver="GTiff", width=shape[1], height=shape[0], count=1,
                                dtype="float32", crs=crs, transform=transform, nodata=np.nan, compress="deflate") as out:
                 out.write(values["processed"], 1)
                 out.update_tags(**inference_metadata["identity"]["checkpoints"], units=UNITS,
+                                **aridity_metadata,
                                 sign_convention="negative denotes uptake",
                                 raw_source=str(native_paths["final"]),
-                                formula="seed42_native_10m_final * local_GWL_upland_fraction")
+                                formula="seed42_native_10m_final * local_GWL_upland_fraction * static_aridity_fraction")
             metadata["postprocessed_raster"] = str(path)
     return case, values, transform, crs, metadata
 
@@ -204,7 +228,7 @@ def plot_figure(config):
         west, south, east, north = transform_bounds(crs, "EPSG:4326", left, bottom, right, top)
         extent = (west - 0.008, east + 0.008, south - 0.008, north + 0.008)
         names = [None, "base", "final"] + (["processed"] if processed else [])
-        titles = ["Local context", "LSTM", "U-Net, before postprocessing", "U-Net × upland fraction"]
+        titles = ["Local context", "LSTM", "U-Net, before postprocessing", "U-Net × post process"]
         for j, (axis, key) in enumerate(zip(axes[i], names)):
             axis.set_extent(extent, crs=ccrs.PlateCarree())
             axis.set_facecolor("0.92")
@@ -214,6 +238,7 @@ def plot_figure(config):
             else:
                 image = axis.imshow(values[key], origin="upper", extent=(left, right, bottom, top),
                                     transform=ccrs.epsg(crs.to_epsg()), interpolation="nearest",
+                                    regrid_shape=max(values[key].shape),
                                     cmap=cmap, norm=norm, rasterized=True)
             for r, c in case["cells"]:
                 x0, y0, x1, y1 = cell_bounds(r, c)

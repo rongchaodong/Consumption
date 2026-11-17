@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
@@ -63,6 +64,115 @@ def _draw(axis, values, extent, title, cmap, limits, coastlines, *, norm=None):
     axis.tick_params(labelsize=8)
     axis.grid(alpha=0.12, linewidth=0.4)
     return image
+
+
+def plot_aridity_comparison(input_path, aridity_path, output_dir):
+    """Compare one full year, integrating actual month lengths without new inference."""
+    from extrapolation_005deg import uptake_budget, BUDGET_METHOD
+    from upland_postprocessing import (GWL_FORMULA, aridity_metadata,
+                                       assert_aridity_alignment, multiply_upland)
+    from rasterio.windows import Window
+    from matplotlib.backends.backend_pdf import PdfPages
+    from cartopy.io import shapereader
+
+    plot_code = str(HERE / "plot_code")
+    if plot_code not in sys.path:
+        sys.path.insert(0, plot_code)
+    from common import FLUX_LABEL, configure_style, cached_coastline, flux_cmap, load_config
+    from plot_yearly_maps import yearly_figure
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    configure_style()
+    limits = load_config()["global_limits"]
+    regions = [("Sahara", (-15, 35, 15, 35)),
+               ("Tibet and adjacent basins", (75, 105, 27, 40)),
+               ("Atacama / South America", (-80, -60, -35, -10))]
+    report = {"budget_method": BUDGET_METHOD, **aridity_metadata(aridity_path),
+              "before_tg_year": 0., "common_before_tg_year": 0., "after_tg_year": 0.,
+              "input_valid_cells": 0, "output_valid_cells": 0, "missing_ai_cells": 0,
+              "regions": {name: dict(before_tg_year=0., after_tg_year=0.) for name, _ in regions}}
+    with rasterio.open(input_path) as source, rasterio.open(aridity_path) as aridity:
+        assert_aridity_alignment(source, aridity)
+        if source.count != 12 or source.tags().get("postprocessing_formula") != GWL_FORMULA:
+            raise ValueError("Annual comparison requires an existing GWL-only 12-month product")
+        transform, bounds, year = source.transform, source.bounds, int(source.tags()["year"])
+        before = np.full(source.shape, np.nan, np.float32)
+        after = np.full(source.shape, np.nan, np.float32)
+        for row in range(0, source.height, 128):
+            window = Window(0, row, source.width, min(128, source.height - row))
+            monthly = source.read(window=window, masked=True).filled(np.nan)
+            fraction = aridity.read(1, window=window, masked=True).filled(np.nan)
+            adjusted = multiply_upland(monthly, np.broadcast_to(fraction, monthly.shape))
+            common = np.isfinite(monthly[0]) & np.isfinite(fraction)
+            report["input_valid_cells"] += int(np.isfinite(monthly[0]).sum())
+            report["output_valid_cells"] += int(common.sum())
+            report["missing_ai_cells"] += int((np.isfinite(monthly[0]) & ~np.isfinite(fraction)).sum())
+            local_transform = source.window_transform(window)
+            report["before_tg_year"] += uptake_budget(monthly, local_transform, year)
+            report["common_before_tg_year"] += uptake_budget(np.where(common[None], monthly, np.nan), local_transform, year)
+            report["after_tg_year"] += uptake_budget(adjusted, local_transform, year)
+            before[row:row+int(window.height)] = monthly.mean(axis=0)
+            after[row:row+int(window.height)] = adjusted.mean(axis=0)
+            for name, extent in regions:
+                region_window = rasterio.windows.from_bounds(
+                    extent[0], extent[2], extent[1], extent[3], transform=transform).round_offsets().round_lengths()
+                start, stop = max(row, int(region_window.row_off)), min(row+int(window.height), int(region_window.row_off+region_window.height))
+                col0, col1 = int(region_window.col_off), int(region_window.col_off+region_window.width)
+                if start < stop:
+                    section = np.s_[:, start-row:stop-row, col0:col1]
+                    t = source.window_transform(Window(col0, start, col1-col0, stop-start))
+                    report["regions"][name]["before_tg_year"] += uptake_budget(monthly[section], t, year)
+                    report["regions"][name]["after_tg_year"] += uptake_budget(adjusted[section], t, year)
+    report["year"] = year
+    report["map_aggregation"] = "Arithmetic mean of 12 months; budgets use actual calendar days"
+    reduction = report["before_tg_year"] - report["after_tg_year"]
+    print(f"{year} annual net uptake: {report['before_tg_year']:.9f} -> {report['after_tg_year']:.9f} Tg CH4/yr; "
+          f"reduction={reduction:.9f} ({100*reduction/report['before_tg_year']:.4f}%); "
+          f"common-support before={report['common_before_tg_year']:.9f}; missing AI cells={report['missing_ai_cells']:,}", flush=True)
+    for name, totals in report["regions"].items():
+        print(f"{name}: {totals['before_tg_year']:.9f} -> {totals['after_tg_year']:.9f} Tg CH4/yr", flush=True)
+    difference = after - before
+    delta = max(float(np.nanmax(np.abs(difference))), 1e-4)
+    coastline = list(shapereader.Reader(cached_coastline()).geometries())
+    panels = [(before, "U-Net, upland adjusted", flux_cmap(), limits),
+              (after, "U-Net, upland + aridity adjusted", flux_cmap(), limits),
+              (difference, "Aridity adjustment (after minus before)", plt.get_cmap("RdBu_r"), (-delta, delta))]
+    lon_edges = transform.c + np.arange(before.shape[1] + 1) * transform.a
+    lat_edges = transform.f + np.arange(before.shape[0] + 1) * transform.e
+    report["map_style"] = "plot_yearly_maps.yearly_figure; Robinson; common font, coastline and flux scale"
+    output = output_dir / f"aridity_comparison_{year}_annual_global.pdf"
+    temporary = output.with_suffix(".part.pdf")
+    with PdfPages(temporary, metadata={"Title": f"{year} annual aridity comparison", "Subject": json.dumps(report)}) as pdf:
+        for index, (values, title, cmap, color_limits) in enumerate(panels):
+            total = [report["before_tg_year"], report["after_tg_year"], reduction][index]
+            budget_label = "Annual net uptake" if index < 2 else "Annual net uptake reduction"
+            fig = yearly_figure(
+                values, lon_edges, lat_edges,
+                f"{year} annual mean soil methane flux | {title}\n"
+                f"{budget_label}: {total:.2f} Tg CH₄ yr⁻¹", coastline, color_limits, cmap,
+                FLUX_LABEL if index < 2 else "Change in CH₄ flux (mg CH₄ m⁻² day⁻¹)")
+            pdf.savefig(fig, bbox_inches="tight", pad_inches=.05)
+            plt.close(fig)
+            print(f"{year}: rendered annual comparison page {index + 1}/3 with yearly_maps style", flush=True)
+    temporary.replace(output)
+    output.with_suffix(".png").unlink(missing_ok=True)
+    coastlines = _coastlines()
+    fig, axes = plt.subplots(3, 3, figsize=(17, 11), constrained_layout=True)
+    for axes_row, (name, extent) in zip(axes, regions):
+        window = rasterio.windows.from_bounds(extent[0], extent[2], extent[1], extent[3],
+                                               transform=transform).round_offsets().round_lengths()
+        rows, cols = window.toslices()
+        totals = report["regions"][name]
+        titles = [f"GWL only | {totals['before_tg_year']:.3f} Tg/yr",
+                  f"GWL x aridity | {totals['after_tg_year']:.3f} Tg/yr", "After - before"]
+        for axis, (values, _, cmap, limits), title in zip(axes_row, panels, titles):
+            image = _draw(axis, values[rows, cols], extent, f"{name}\n{title}", cmap, limits, coastlines)
+            bar = fig.colorbar(image, ax=axis, orientation="horizontal", pad=.1, shrink=.85)
+            bar.set_label(FLUX_UNITS, fontsize=8)
+    fig.savefig(output_dir / f"aridity_comparison_{year}_annual_regions.png", dpi=160)
+    plt.close(fig)
+    return report
 
 
 def _read(year, raw_dir, output_dir, upland_path):
@@ -337,11 +447,18 @@ def main():
     parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--upland-path", type=Path, default=UPLAND_PATH)
+    parser.add_argument("--aridity-monthly-source", type=Path,
+                        help="Compare this GWL-only 12-band year with static aridity; no new inference")
+    parser.add_argument("--aridity-fraction", type=Path,
+                        default=ROOT / "Dataset/Global_Aridity_Index/aridity_fraction_AIge003_005deg.tif")
     parser.add_argument("--annual-years", type=int, nargs="+",
                         help="Render annual processed flux PNGs using the original raw-map style")
     parser.add_argument("--workers", type=int, default=1,
                         help="Number of processes for annual PNG rendering")
     args = parser.parse_args()
+    if args.aridity_monthly_source:
+        plot_aridity_comparison(args.aridity_monthly_source, args.aridity_fraction, args.output_dir)
+        return
     if args.workers < 1:
         parser.error("--workers must be positive")
     if args.annual_years is not None:

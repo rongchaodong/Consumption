@@ -21,6 +21,8 @@ def main(argv=None, default_figure="all"):
     parser.add_argument("--config", help="JSON paths are relative to the configuration file")
     parser.add_argument("--output-dir")
     parser.add_argument("--font-dir")
+    parser.add_argument("--dpi", type=int, help="PNG resolution; default from config (300)")
+    parser.add_argument("--pdf-dpi", type=int, help="PDF raster-layer resolution; default from config (600); text stays vector")
     parser.add_argument("--base-checkpoint", help="Base checkpoint for ALE; default is the selected BiLSTM")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--japan-case", choices=["Japan_35N_137p5E", "Japan_43N_142E"])
@@ -28,6 +30,10 @@ def main(argv=None, default_figure="all"):
     parser.add_argument("--without-basemap", action="store_true", help="Explicit offline plain background")
     args = parser.parse_args(argv)
     config = load_config(args.config, args.output_dir)
+    if args.dpi is not None:
+        config["dpi"] = args.dpi
+    if args.pdf_dpi is not None:
+        config["pdf_dpi"] = args.pdf_dpi
     config["device"] = args.device
     if args.base_checkpoint:
         config["ale_base_checkpoint"] = args.base_checkpoint

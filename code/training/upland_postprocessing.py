@@ -1,5 +1,7 @@
 """Apply aligned annual upland fractions to saved methane flux predictions."""
 
+import argparse
+import calendar
 import hashlib
 import json
 import time
@@ -17,6 +19,114 @@ RAW_DIR = Path(__file__).resolve().parent / "extrapolation_maps/static_ae_histor
 PROCESSED_DIR = RAW_DIR.parent / "005deg_processed"
 UPLAND_PATH = (ROOT / "Dataset/GWL_FCS30D/upland_005deg/"
                "GWL_FCS30D_upland_fraction_2000_2022_005deg.nc")
+ARIDITY_PATH = ROOT / "Dataset/Global_Aridity_Index/aridity_fraction_AIge003_005deg.tif"
+GWL_FORMULA = "monthly_physical_flux * annual_upland_fraction"
+ARIDITY_FORMULA = GWL_FORMULA + " * static_aridity_fraction"
+
+
+def assert_aridity_alignment(source, aridity):
+    if (aridity.count != 1 or aridity.shape != source.shape
+            or aridity.crs != source.crs or aridity.transform != source.transform
+            or aridity.crs.to_epsg() != 4326
+            or aridity.transform.a <= 0 or aridity.transform.e >= 0
+            or aridity.transform.b or aridity.transform.d):
+        raise ValueError("Aridity fraction must match the exact prediction grid; no resampling")
+
+
+def aridity_metadata(path):
+    with rasterio.open(path) as source:
+        tags = source.tags()
+        if tags.get("threshold_ai") != "0.03" or tags.get("climatology") != "1970-2000":
+            raise ValueError("Expected the static 1970-2000 AI>=0.03 fraction mask")
+    return dict(
+        aridity_fraction_source=str(Path(path).resolve()),
+        aridity_fraction_sha256=_checksum(path), aridity_threshold_ai="0.03",
+        aridity_climatology="1970-2000; static for all prediction years",
+        fraction_combination="Product of separately aggregated fractions; approximate spatial intersection",
+    )
+
+
+def apply_aridity_to_monthly(input_path, output_path, aridity_path=ARIDITY_PATH, month=None):
+    """Append aridity to an existing GWL-adjusted product, without multiplying GWL again."""
+    input_path, output_path = Path(input_path), Path(output_path)
+    if month is not None and not 1 <= month <= 12:
+        raise ValueError("Month must be 1..12")
+    if output_path.resolve() in (input_path.resolve(), Path(aridity_path).resolve()):
+        raise ValueError("Output must differ from both input products")
+    if output_path.exists():
+        raise FileExistsError(output_path)
+    metadata = aridity_metadata(aridity_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = output_path.with_suffix(".tif.part")
+    before = common_before = after = 0.0
+    missing = changed = valid_before = valid_after = 0
+    try:
+        with rasterio.open(input_path) as source, rasterio.open(aridity_path) as aridity:
+            assert_aridity_alignment(source, aridity)
+            tags = source.tags()
+            if (source.count != 12 or tags.get("postprocessing_formula") != GWL_FORMULA
+                    or tags.get("aridity_fraction_source", "none") != "none"):
+                raise ValueError("Input must be a GWL-only 12-band monthly product; refusing duplicate masks")
+            if source.dtypes != ("float32",) * 12:
+                raise ValueError("Expected the existing float32 monthly flux format")
+            year = int(tags["year"])
+            months = [month] if month is not None else list(range(1, 13))
+            profile = {**source.profile, "count": len(months)}
+            with rasterio.open(partial, "w", **profile) as target:
+                target.update_tags(**{**tags, **metadata,
+                    "postprocessing_formula": ARIDITY_FORMULA,
+                    "aridity_input_product": str(input_path.resolve()),
+                    "band_order": f"{year}-{month:02d}" if month is not None else tags["band_order"],
+                    "nan_policy": "Preserve input NoData; missing aridity support gives NoData"})
+                for band, selected in enumerate(months, 1):
+                    target.update_tags(band, **source.tags(selected))
+                    if source.descriptions[selected - 1]:
+                        target.set_band_description(band, source.descriptions[selected - 1])
+                    if source.units[selected - 1]:
+                        target.set_band_unit(band, source.units[selected - 1])
+                for row in range(0, source.height, 128):
+                    window = Window(0, row, source.width, min(128, source.height - row))
+                    fraction = aridity.read(1, window=window, masked=True).filled(np.nan)
+                    values = source.read(months, window=window, masked=True).filled(np.nan)
+                    adjusted = multiply_upland(values, np.broadcast_to(fraction, values.shape))
+                    common = np.isfinite(values) & np.isfinite(adjusted)
+                    valid_before += int(np.isfinite(values).sum())
+                    valid_after += int(np.isfinite(adjusted).sum())
+                    missing += int((np.isfinite(values) & ~np.isfinite(adjusted)).sum())
+                    changed += int((common & (values != adjusted)).sum())
+                    lat = source.transform.f + (row + np.arange(int(window.height)) + .5) * source.transform.e
+                    area = cell_areas(lat, source.transform)[None, :, None]
+                    days = np.array([calendar.monthrange(year, m)[1] for m in months])[:, None, None]
+                    before -= float(np.sum(np.where(np.isfinite(values), values, 0).astype(np.float64) * area * days)) * 1e-15
+                    common_before -= float(np.sum(np.where(common, values, 0).astype(np.float64) * area * days)) * 1e-15
+                    after -= float(np.sum(np.where(common, adjusted, 0).astype(np.float64) * area * days)) * 1e-15
+                    if source.nodata is not None and np.isfinite(source.nodata):
+                        adjusted[~np.isfinite(adjusted)] = source.nodata
+                    target.write(adjusted, window=window)
+                target.update_tags(
+                    net_uptake_tg_ch4_period=after, input_net_uptake_tg_ch4_period=before,
+                    common_input_net_uptake_tg_ch4_period=common_before,
+                    budget_period=f"{year}-{month:02d}" if month is not None else str(year),
+                    budget_method="Signed daily flux x actual month days x spherical cell area; R=6371000 m; mg to Tg=1e-15",
+                    input_valid_values=valid_before, output_valid_values=valid_after,
+                    missing_aridity_values=missing, changed_values=changed)
+        # Read back the actual stored values before publishing the completed file.
+        with rasterio.open(input_path) as source, rasterio.open(aridity_path) as aridity, rasterio.open(partial) as target:
+            assert_aridity_alignment(target, aridity)
+            for row in range(0, source.height, 128):
+                window = Window(0, row, source.width, min(128, source.height - row))
+                values = source.read(months, window=window, masked=True).filled(np.nan)
+                fraction = aridity.read(1, window=window, masked=True).filled(np.nan)
+                expected = multiply_upland(values, np.broadcast_to(fraction, values.shape))
+                if not np.array_equal(target.read(window=window, masked=True).filled(np.nan), expected, equal_nan=True):
+                    raise RuntimeError("Stored aridity product differs from direct multiplication")
+        partial.replace(output_path)
+    finally:
+        partial.unlink(missing_ok=True)
+    print(f"Saved {output_path}; valid values {valid_before:,}->{valid_after:,}, "
+          f"changed={changed:,}, missing AI={missing:,}; net uptake {before:.9f}->{after:.9f} Tg CH4 "
+          f"for {year}, months={months}; before on common support={common_before:.9f}", flush=True)
+    return output_path
 
 
 def clamp_mask_year(year):
@@ -279,3 +389,14 @@ def postprocess_year(year, upland_path=UPLAND_PATH, raw_dir=RAW_DIR,
         from plot_upland_postprocessing import plot_review
         plot_review(year, raw_dir, output_dir, upland_path)
     return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Append static aridity to an existing GWL-only monthly product")
+    parser.add_argument("--input-monthly", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--aridity-fraction", type=Path, default=ARIDITY_PATH)
+    parser.add_argument("--month", type=int, choices=range(1, 13), required=True,
+                        help="Select one month for initial verification")
+    args = parser.parse_args()
+    apply_aridity_to_monthly(args.input_monthly, args.output, args.aridity_fraction, args.month)

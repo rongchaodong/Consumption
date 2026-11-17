@@ -19,6 +19,7 @@
   "tem_path": "../../../Dataset/TEM_ch4_wetland_soilsink_1950_2020_mgm2day.nc4",
   "memo_path": "../../../Dataset/MeMo_1990-2009_monthly_corrected.nc",
   "upland_path": "../../../Dataset/GWL_FCS30D/upland_005deg/GWL_FCS30D_upland_fraction_2000_2022_005deg.nc",
+  "aridity_path": "../../../Dataset/Global_Aridity_Index/aridity_fraction_AIge003_005deg.tif",
   "gwl_tiles": "/glade/work/rdong/GWL_FCS30D/tiles",
   "driver_dir": "../../../data_processed/residual_005deg_era5",
   "native_10m_dir": "../figure/cache/native_10m_seed42",
@@ -27,6 +28,7 @@
   "japan_case": "Japan_43N_142E",
   "month": 7,
   "dpi": 300,
+  "pdf_dpi": 600,
   "ale_bins": 20,
   "ale_batch_size": 64,
   "ale_unet_batch_size": 4

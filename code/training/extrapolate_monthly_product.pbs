@@ -25,16 +25,18 @@ if [[ "${VERIFY_EXISTING:-0}" == 1 ]]; then verification+=(--verify-existing); f
     --unet-checkpoint code/model_save/residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth \
     --data-dir data_processed/residual_005deg_era5 \
     --output-dir /glade/work/rdong/uptake/product/ \
-    --unprocessed-base --yearly --no-yearly-plots \
+    --unprocessed-base --yearly --no-yearly-plots --use-aridity-mask \
     --yearly-output-dir code/training/figure/cache/yearly \
     --overwrite "${verification[@]}"
 
 "$python_bin" -B -u code/training/plot_code/plot_yearly_maps.py \
     --years "$product_year" \
     --yearly-dir code/training/figure/cache/yearly \
-    --output-dir code/training/figure/yearly_maps \
+    --output-dir code/training/figure/yearly_maps_AI \
     --base-checkpoint code/model_save/lstm/chamber_all_baseline_ynorm_new_data_all.pth \
     --unet-checkpoint code/model_save/residual_unet/residual_downscaler_005deg_history_static_ae_new_data_all.pth
 
 "$python_bin" -B -u code/training/plot_code/verify_seed42_figures.py \
-    --yearly-only --years "$product_year"
+    --yearly-only --years "$product_year" \
+    --yearly-dir code/training/figure/cache/yearly \
+    --output-dir code/training/figure/yearly_maps_AI

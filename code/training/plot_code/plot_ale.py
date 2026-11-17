@@ -31,11 +31,6 @@ import torch
 
 CATEGORICAL_DRIVERS = {'cltveg', 'vegetation_type_11', 'climatetype'}
 PLOTTED_FEATURES = [j for j, name in enumerate(DRIVER_NAMES) if name not in CATEGORICAL_DRIVERS]
-DRIVER_LABELS = [
-    'Elevation', 'Clay', 'Sand', 'Silt', 'cltveg', 'pH', 'Bulk density',
-    'Vegetation type 11', 'Climate type', 'Soil organic carbon', 'Precipitation',
-    'Solar radiation', 'Temperature', 'Vapor pressure', 'Soil moisture',
-]
 SCALES = {5: .1, 6: .01, 9: .1}
 UNITS = {
     0: 'm', 1: r'g kg$^{-1}$', 2: r'g kg$^{-1}$', 3: r'g kg$^{-1}$',
@@ -43,7 +38,7 @@ UNITS = {
     10: r'mm month$^{-1}$', 11: r'W m$^{-2}$', 12: '°C',
     13: 'hPa', 14: r'm$^3$ m$^{-3}$',
 }
-MODEL_LABELS = {'base': 'Base BiLSTM', 'unet': 'Base + U-Net'}
+MODEL_LABELS = {'base': 'LSTM', 'unet': 'Residual U-Net'}
 MODEL_COLORS = {'base': '#2166ac', 'unet': '#b2182b'}
 
 
@@ -230,7 +225,7 @@ def save_pdf(fig, name, metadata, output):
     return output / name
 
 
-def overview(curves, raw, label, metadata, output, baselines=None):
+def overview(curves, raw, metadata, output, baselines=None):
     models = list(curves[PLOTTED_FEATURES[0]])
     fig, axes = plt.subplots(3, 4, figsize=(13.5, 10.3))
     for panel, feature in enumerate(PLOTTED_FEATURES):
@@ -240,8 +235,6 @@ def overview(curves, raw, label, metadata, output, baselines=None):
         for model in models:
             curve = curves[feature][model]
             reference = 0. if baselines is None else baselines[model]
-            if baselines is not None:
-                ax.axhline(reference, color=MODEL_COLORS[model], linewidth=0.8, linestyle=':', alpha=.6)
             ax.plot(curve['grid'] * SCALES.get(feature, 1.), curve['effect'] + reference,
                     color=MODEL_COLORS[model], linewidth=1.8,
                     linestyle='-' if model == 'base' else '--',
@@ -250,40 +243,30 @@ def overview(curves, raw, label, metadata, output, baselines=None):
         ax.plot(rug * SCALES.get(feature, 1.), np.full(len(rug), 0.035), '|',
                 color='black', alpha=0.12, transform=ax.get_xaxis_transform(),
                 markersize=7, markeredgewidth=0.5)
-        ax.set_xlabel(f'{DRIVER_LABELS[feature]} ({UNITS[feature]})', fontsize=10)
-        ax.set_title(f'({chr(97 + panel)}) {DRIVER_NAMES[feature]}', fontsize=15)
-        ax.tick_params(labelsize=10)
+        ax.set_title(f'({chr(97 + panel)}) {DRIVER_NAMES[feature]}', fontsize=20)
+        ax.tick_params(labelsize=14)
         ax.ticklabel_format(style='sci', axis='x', scilimits=(-3, 4), useMathText=True)
+        ax.xaxis.get_offset_text().set_fontsize(14)
+        ax.yaxis.get_offset_text().set_fontsize(14)
         ax.grid(axis='y', linestyle=':', alpha=0.3)
     centered = baselines is None
     title = 'Accumulated local effects of 12 continuous drivers'
     ylabel = r'Centered ALE (mg CH$_4$ m$^{-2}$ day$^{-1}$)'
-    footnote = 'Curves centered over the same observed months; grey marks show sample distribution.'
     name = 'ale_all_drivers.pdf'
     if not centered:
-        title = 'ALE responses on the CH$_4$ flux scale: 12 continuous drivers'
-        ylabel = r'Baseline-shifted ALE flux (mg CH$_4$ m$^{-2}$ day$^{-1}$)'
-        footnote = 'Centered ALE + each model\'s mean prediction; dotted lines show those means. '
-        footnote += '; '.join(f'{MODEL_LABELS[m]}: {baselines[m]:.3f}' for m in models)
+        title = 'ALE responses on the CH$_4$ flux scale'
+        ylabel = r'ALE CH$_4$ flux (mg CH$_4$ m$^{-2}$ day$^{-1}$)'
         name = 'ale_all_drivers_flux_scale.pdf'
         metadata = {**metadata, 'flux_scale_baselines': baselines,
                     'flux_scale_definition': 'Each centered curve + that model mean; not a conditional mean or full prediction'}
-    paired_note = ('AE and full spatial context fixed; target 0.5° parent perturbed. '
-                   if 'unet' in models else '')
-    footnote += '\n' + paired_note + 'Monthly: target month only; static: all 12 months. '
-    footnote += ('\nNegative centered effects = stronger uptake relative to the mean. '
-                 if centered else '\nShifted effects are not conditional means or full predictions; negative = uptake. ')
-    footnote += 'Categorical inputs retained. No causal interpretation.'
-    fig.suptitle(title, fontsize=20, y=.995)
+    fig.suptitle(title, fontsize=24, y=.995)
     fig.legend(handles=[Line2D([], [], color=MODEL_COLORS[m], lw=2,
                                linestyle='-' if m == 'base' else '--',
                                marker='o' if m == 'base' else 's', label=MODEL_LABELS[m])
                         for m in models], loc='upper center', bbox_to_anchor=(.52, .95),
-               ncol=len(models), frameon=False, fontsize=12)
-    fig.text(.52, .898, f'{label} | {len(raw):,} observed months', ha='center', fontsize=11)
-    fig.supylabel(ylabel, x=.008, fontsize=13)
-    fig.text(.52, .005, footnote, ha='center', fontsize=10)
-    fig.tight_layout(rect=(.035, .07, 1, .89), h_pad=1.8, w_pad=1.5)
+               ncol=len(models), frameon=False, fontsize=20)
+    fig.supylabel(ylabel, x=.008, fontsize=18)
+    fig.tight_layout(rect=(.035, .02, 1, .90), h_pad=1.8, w_pad=1.5)
     return save_pdf(fig, name, metadata, output)
 
 
@@ -333,13 +316,10 @@ def generate_figures(model, dataset, stats, device, config, checkpoint, unet=Non
     else:
         unet.eval().requires_grad_(False)
         unet_checkpoint = Path(config.get('ale_unet_checkpoint', UNET_CHECKPOINT)).resolve()
-        unet_metadata, unet_digest = unet_identity(unet_checkpoint, digest)
+        _, unet_digest = unet_identity(unet_checkpoint, digest)
         checkpoints.update(unet_checkpoint=str(unet_checkpoint), unet_checkpoint_sha256=unet_digest)
         curves, baselines = paired_ale(model, unet, dataset, stats, config, device, inputs, raw, rows, months)
     models = list(baselines)
-    label = f'Seed {training["seed"]}, Base epoch {training["epochs"]}, 12-month BiLSTM'
-    if unet is not None:
-        label += f', U-Net epoch {unet_metadata["best_epoch"]}'
     metadata = dict(checkpoints=checkpoints, seed=training['seed'], epoch=training['epochs'],
                     sequence_length=12, bidirectional=True, drivers=DRIVER_NAMES,
                     plotted_drivers=[DRIVER_NAMES[j] for j in PLOTTED_FEATURES],
@@ -351,8 +331,8 @@ def generate_figures(model, dataset, stats, device, config, checkpoint, unet=Non
                     centering='Empirical interpolation mean, separately for each model',
                     postprocessing='none; raw model flux before upland fraction',
                     evaluation='All-data chamber response; not held-out validation or causal effects')
-    paths = [overview(curves, raw, label, metadata, output),
-             overview(curves, raw, label, metadata, output, baselines)]
+    paths = [overview(curves, raw, metadata, output),
+             overview(curves, raw, metadata, output, baselines)]
     assert hashlib.sha256(checkpoint.read_bytes()).hexdigest() == digest
     if unet is not None:
         assert hashlib.sha256(unet_checkpoint.read_bytes()).hexdigest() == unet_digest

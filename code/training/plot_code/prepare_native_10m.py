@@ -43,8 +43,10 @@ def prepare_case(config, case):
             return paths, metadata
 
     settings = Config(batch_size=1)
+    if config.get("device", "auto") != "auto":
+        settings.device = torch.device(config["device"])
     torch.set_num_threads(4)
-    if not torch.cuda.is_available():
+    if settings.device.type == "cpu":
         print("Native 10 m inference is running on CPU; submit plot_figures.pbs for GPU execution", flush=True)
     base, unet = load_models(settings, identity["checkpoints"]["unet_checkpoint"])
     # This is the original complete-mosaic forward pass: 64 native AE bands,

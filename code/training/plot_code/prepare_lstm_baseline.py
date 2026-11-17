@@ -41,6 +41,8 @@ def prepare_baseline(config):
         # Invalidate before writing any new year, so partial jobs cannot be reused.
         manifest.unlink(missing_ok=True)
     settings = Config()
+    if config.get("device", "auto") != "auto":
+        settings.device = torch.device(config["device"])
     settings.base_lstm_ckpt = str(checkpoint)
     torch.set_num_threads(4)
     model = None

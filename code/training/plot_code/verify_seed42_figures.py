@@ -54,14 +54,20 @@ def verify():
         with rasterio.open(config["cache_dir"] / f"{prefix}_upland_fraction.tif") as src:
             fraction = src.read(1)
             assert grid == (src.shape, src.crs, src.transform)
+        with rasterio.open(config["cache_dir"] / f"{prefix}_aridity_fraction.tif") as src:
+            aridity = src.read(1)
+            assert grid == (src.shape, src.crs, src.transform)
         with rasterio.open(config["cache_dir"] / f"{prefix}_postprocessed.tif") as src:
             processed = src.read(1)
             for key, value in expected.items():
                 assert src.tags()[key] == value
-        np.testing.assert_array_equal(processed, raw * fraction)
-        np.testing.assert_array_equal(np.isfinite(processed), np.isfinite(raw) & np.isfinite(fraction))
+        np.testing.assert_array_equal(processed, raw * fraction * aridity)
+        np.testing.assert_array_equal(np.isfinite(processed),
+                                      np.isfinite(raw) & np.isfinite(fraction) & np.isfinite(aridity))
     for case in regional["cases"]:
-        samples = case["postprocessed_values_at_chambers"]
+        assert case["metadata"]["base"]["postprocessing_formula"] == "none"
+        assert case["metadata"]["residual"]["postprocessing_formula"].endswith(" * static_aridity_fraction")
+        samples = case["values_at_chambers"]
         n, rmses = paired_rmse(samples["observed"], samples["base"], samples["final"])
         assert n == case["rmse"]["n_used"]
         np.testing.assert_allclose(rmses, [case["rmse"]["base"], case["rmse"]["final"]])
@@ -107,13 +113,13 @@ def verify():
     print(json.dumps(summary, indent=2), flush=True)
 
 
-def verify_yearly(years=None):
+def verify_yearly(years=None, yearly_dir=None, output_dir=None):
     """Check final annual PDFs, visible totals, masks, units and model sources."""
     from plot_yearly_maps import MAPS, read_yearly, annual_uptake
 
     training = Path(__file__).resolve().parent.parent
-    yearly_dir = training / 'figure/cache/yearly'
-    output = training / 'figure/yearly_maps'
+    yearly_dir = Path(yearly_dir) if yearly_dir is not None else training / 'figure/cache/yearly'
+    output = Path(output_dir) if output_dir is not None else training / 'figure/yearly_maps'
     checkpoints = selected_checkpoints()
     checked = 0
     for year in range(1979, 2026) if years is None else years:
@@ -140,5 +146,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--yearly-only', action='store_true')
     parser.add_argument('--years', type=int, nargs='+')
+    parser.add_argument('--yearly-dir', type=Path)
+    parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
-    verify_yearly(args.years) if args.yearly_only else verify()
+    verify_yearly(args.years, args.yearly_dir, args.output_dir) if args.yearly_only else verify()

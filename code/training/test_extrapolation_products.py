@@ -50,6 +50,43 @@ class MonthlyProductTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 production.process_monthly_tile(self.months, np.full((2, 3), bad), self.valid)
 
+    def test_optional_aridity_applies_to_all_months_after_gwl_and_propagates_missing(self):
+        aridity = np.array([[0, .25, 1], [1, np.nan, 1]], np.float32)
+        actual = production.process_monthly_tile(self.months, self.fraction, self.valid, aridity)
+        np.testing.assert_array_equal(actual, self.expected * aridity)
+        np.testing.assert_array_equal(production.process_monthly_tile(self.months, self.fraction, self.valid), self.expected)
+        for bad in (-.1, 1.1, np.inf):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                production.process_monthly_tile(self.months, self.fraction, self.valid, np.full((2, 3), bad))
+
+    def test_aridity_metadata_does_not_mark_unprocessed_base_as_masked(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            tags = {"aridity_fraction_source": "/static/aridity.tif", "aridity_fraction_sha256": "test"}
+            for processed, name in ((True, "unet"), (False, "base")):
+                target = production.open_monthly_product(
+                    stack, Path(directory)/f"{name}.tif", self.source, 2020, name,
+                    Path("upland.nc"), Path("ae.tif"), processed=processed, aridity_tags=tags)
+                self.assertEqual(target.tags()["postprocessing_formula"], production.ARIDITY_FORMULA if processed else "none")
+                self.assertEqual(target.tags().get("aridity_fraction_source"), tags["aridity_fraction_source"] if processed else None)
+
+    def test_skip_existing_rejects_changed_aridity_contents_at_same_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_products(directory)
+            mask = Path(directory) / "aridity.tif"
+            with rasterio.open(mask, "w", driver="GTiff", height=512, width=512, count=1,
+                               dtype="float32", crs=self.source.crs, transform=self.source.transform,
+                               nodata=np.nan) as target:
+                target.write(np.ones((512, 512), np.float32), 1)
+                target.update_tags(threshold_ai="0.03", climatology="1970-2000")
+            tags = production.aridity_metadata(mask)
+            for path in paths.values():
+                with rasterio.open(path, "r+") as target:
+                    target.update_tags(**tags, postprocessing_formula=production.ARIDITY_FORMULA)
+            with rasterio.open(mask, "r+") as target:
+                target.write(np.array([[.5]], np.float32), 1, window=Window(0, 0, 1, 1))
+            with self.assertRaisesRegex(ValueError, "different checkpoints or postprocessing"):
+                production.run_unet(2020, output_dir=directory, skip_existing=True, aridity_path=mask)
+
     def test_annual_uptake_uses_actual_days_native_area_and_signed_flux(self):
         transform = from_origin(-180, 90, 90, 90)
         monthly = np.zeros((12, 2, 2), np.float32)

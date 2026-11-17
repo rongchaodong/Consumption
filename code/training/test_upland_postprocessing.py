@@ -16,11 +16,67 @@ from upland_postprocessing import (
     clamp_mask_year,
     multiply_upland,
     postprocess_year,
+    apply_aridity_to_monthly, ARIDITY_FORMULA, GWL_FORMULA,
+    assert_aridity_alignment,
 )
 
 
 class UplandPostprocessingTests(unittest.TestCase):
     transform = from_origin(-180.0, 90.0, 0.05, 0.05)
+
+    def test_aridity_rejects_half_cell_shift_and_reversed_latitude(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "source.tif"
+            mask = Path(directory) / "mask.tif"
+            self.write_raster(source_path, np.ones((2, 3), np.float32))
+            for transform in (from_origin(-179.975, 90, .05, .05),
+                              from_origin(-180, 90, .05, -.05)):
+                self.write_raster(mask, np.ones((2, 3), np.float32), transform)
+                with rasterio.open(source_path) as source, rasterio.open(mask) as aridity:
+                    with self.assertRaisesRegex(ValueError, "exact prediction grid"):
+                        assert_aridity_alignment(source, aridity)
+
+    def test_existing_month_adds_aridity_once_preserving_metadata_nodata_and_signed_budget(self):
+        raw = np.array([[-4, -8, np.nan], [2, -12, -6]], np.float32)
+        aridity = np.array([[0, .5, 1], [1, np.nan, .25]], np.float32)
+        with tempfile.TemporaryDirectory() as directory:
+            source_path, mask, output = [Path(directory) / n for n in ("monthly.tif", "aridity.tif", "test_month.tif")]
+            self.write_raster(mask, aridity)
+            with rasterio.open(mask, "r+") as target:
+                target.update_tags(threshold_ai="0.03", climatology="1970-2000")
+            with rasterio.open(source_path, "w", driver="GTiff", height=2, width=3, count=12,
+                               dtype="float32", crs="EPSG:4326", transform=self.transform, nodata=np.nan) as target:
+                target.update_tags(year="2020", postprocessing_formula=GWL_FORMULA, upland_mask_year="2020",
+                                   band_order="January to December", units="mg CH4 m-2 day-1")
+                for month in range(1, 13):
+                    target.write(month * raw, month)
+                    target.set_band_unit(month, "mg CH4 m-2 day-1")
+                    target.update_tags(month, time=f"2020-{month:02d}-01")
+            original_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+            apply_aridity_to_monthly(source_path, output, mask, month=2)
+            expected = 2 * np.array([[0, -4, np.nan], [2, np.nan, -1.5]], np.float32)
+            with rasterio.open(output) as target:
+                np.testing.assert_array_equal(target.read(1), expected)
+                self.assertEqual(target.count, 1)
+                self.assertTrue(np.isnan(target.nodata))
+                self.assertEqual(target.tags(1)["time"], "2020-02-01")
+                self.assertEqual(target.units, ("mg CH4 m-2 day-1",))
+                self.assertEqual(target.tags()["postprocessing_formula"], ARIDITY_FORMULA)
+                self.assertEqual(target.tags()["upland_mask_year"], "2020")
+                self.assertEqual(target.tags()["missing_aridity_values"], "1")
+                from upland_postprocessing import cell_areas
+                lat = 90 - (np.arange(2) + .5)*.05
+                total = -np.nansum(expected.astype(np.float64) * cell_areas(lat, self.transform)[:, None]) * 29e-15
+                self.assertAlmostEqual(float(target.tags()["net_uptake_tg_ch4_period"]), total, places=18)
+            self.assertEqual(hashlib.sha256(source_path.read_bytes()).hexdigest(), original_hash)
+            full = Path(directory) / "full_year.tif"
+            apply_aridity_to_monthly(source_path, full, mask)
+            with self.assertRaisesRegex(ValueError, "refusing duplicate masks"):
+                apply_aridity_to_monthly(full, Path(directory)/"duplicate.tif", mask, month=2)
+            with rasterio.open(source_path, "r+") as target:
+                target.update_tags(postprocessing_formula="none")
+            with self.assertRaisesRegex(ValueError, "GWL-only"):
+                apply_aridity_to_monthly(source_path, Path(directory)/"raw.tif", mask, month=2)
 
     def dataset(self):
         t = self.transform

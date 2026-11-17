@@ -20,7 +20,8 @@ from train_residual_downscaler import (
     ResidualUNetDownscaler, base_lstm_for_tiles, sample_driver_tile,
 )
 from upland_postprocessing import (
-    UPLAND_PATH, assert_grid_alignment, clamp_mask_year, multiply_upland,
+    UPLAND_PATH, ARIDITY_PATH, GWL_FORMULA, ARIDITY_FORMULA, aridity_metadata,
+    assert_aridity_alignment, assert_grid_alignment, clamp_mask_year, multiply_upland,
 )
 
 
@@ -112,7 +113,7 @@ def global_product_grid(source):
 
 def open_monthly_product(stack, path, source, year, model, upland_path, ae_path,
                          base_checkpoint=None, unet_checkpoint=None, processed=True,
-                         checkpoint_hashes=None):
+                         checkpoint_hashes=None, aridity_tags=None):
     target = stack.enter_context(rasterio.open(
         path, "w", driver="GTiff", height=source.height, width=source.width,
         count=12, dtype="float32", crs=source.crs, transform=source.transform,
@@ -135,6 +136,9 @@ def open_monthly_product(stack, path, source, year, model, upland_path, ae_path,
         temporal_aggregation="none; each band is a monthly mean daily flux",
         AREA_OR_POINT="Area",
     )
+    if processed and aridity_tags:
+        target.update_tags(**aridity_tags, postprocessing_formula=ARIDITY_FORMULA,
+                           nan_policy="Preserve invalid predictions; invalid upland or aridity fraction gives NaN")
     if checkpoint_hashes:
         target.update_tags(base_checkpoint_sha256=checkpoint_hashes["base"])
         if model == "unet":
@@ -151,14 +155,19 @@ def open_monthly_product(stack, path, source, year, model, upland_path, ae_path,
     return target
 
 
-def process_monthly_tile(values, fraction, valid):
-    """Apply the same annual upland fraction to all 12 physical-unit months."""
+def process_monthly_tile(values, fraction, valid, aridity_fraction=None):
+    """Apply GWL once, then optionally the static aridity fraction, in physical units."""
     if values.shape != (12, *valid.shape) or fraction.shape != valid.shape:
         raise ValueError("Monthly flux, fraction, and validity shapes differ")
     values = np.asarray(values, dtype=np.float32).copy()
     values[:, ~valid] = np.nan
     result = multiply_upland(values, np.broadcast_to(fraction, values.shape))
     support = valid & np.isfinite(fraction)
+    if aridity_fraction is not None:
+        if aridity_fraction.shape != valid.shape:
+            raise ValueError("Aridity fraction and prediction shapes differ")
+        result = multiply_upland(result, np.broadcast_to(aridity_fraction, values.shape))
+        support &= np.isfinite(aridity_fraction)
     if not np.isfinite(result[:, support]).all():
         raise ValueError("Non-finite model prediction at a valid product pixel")
     return result
@@ -199,7 +208,8 @@ def verify_same_predictions(previous, regenerated):
     with rasterio.open(previous) as old, rasterio.open(regenerated) as new:
         if (old.shape, old.count, old.crs, old.transform) != (new.shape, new.count, new.crs, new.transform):
             raise ValueError(f"Regenerated product grid differs: {previous}")
-        for key in ('base_checkpoint_sha256', 'unet_checkpoint_sha256', 'postprocessing_formula'):
+        for key in ('base_checkpoint_sha256', 'unet_checkpoint_sha256', 'postprocessing_formula',
+                    'aridity_fraction_sha256'):
             if old.tags().get(key) != new.tags().get(key):
                 raise ValueError(f"Reproducibility check requires matching model sources: {previous}: {key}")
         for _, window in new.block_windows(1):
@@ -257,11 +267,12 @@ def tile_starts(size, tile_size, stride=None):
 def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
              yearly=False, yearly_output_dir=YEARLY_DIR, skip_existing=False, data_dir=None,
              base_checkpoint=None, unet_checkpoint=None, unprocessed_base=False,
-             no_yearly_plots=False, overwrite=False, verify_existing=False):
+             no_yearly_plots=False, overwrite=False, verify_existing=False, aridity_path=None):
     base_checkpoint = Path(base_checkpoint or BASE_CHECKPOINT).resolve()
     unet_checkpoint = Path(unet_checkpoint or UNET_CHECKPOINT).resolve()
     output_dir = Path(output_dir)
     paths = product_paths(output_dir, year)
+    aridity_tags = aridity_metadata(aridity_path) if aridity_path is not None else None
     existing = [path for path in paths.values() if path.exists()]
     if existing and not overwrite:
         if not skip_existing or len(existing) != len(paths):
@@ -274,11 +285,13 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
                 expected["unet_checkpoint"] = str(unet_checkpoint)
             expected["postprocessing_formula"] = (
                 "none" if name == "base" and unprocessed_base
-                else "monthly_physical_flux * annual_upland_fraction")
+                else ARIDITY_FORMULA if aridity_tags else GWL_FORMULA)
+            if aridity_tags and not (name == "base" and unprocessed_base):
+                expected.update(aridity_tags)
             if any(tags.get(key) != value for key, value in expected.items()):
                 raise ValueError(
-                    f"Existing product uses different checkpoints: {path}. "
-                    "Use a new --output-dir for the new model pair."
+                    f"Existing product uses different checkpoints or postprocessing: {path}. "
+                    "Use a new --output-dir for the new configuration."
                 )
             for model in ("base", "unet") if name == "unet" else ("base",):
                 checkpoint = base_checkpoint if model == "base" else unet_checkpoint
@@ -347,12 +360,16 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
         grid = global_product_grid(source)
         height, width, tile_size = grid.height, grid.width, 256
         assert_grid_alignment(grid, upland)
+        aridity = None
+        if aridity_path is not None:
+            aridity = stack.enter_context(rasterio.open(aridity_path))
+            assert_aridity_alignment(grid, aridity)
         mask_index = int(np.flatnonzero(upland["year"][:] == mask_year)[0])
         targets = {name: open_monthly_product(
                        stack, path, grid, year, name, upland_path, ae_path,
                        base_checkpoint, unet_checkpoint,
                        processed=not (name == "base" and unprocessed_base),
-                       checkpoint_hashes=checkpoint_hashes)
+                       checkpoint_hashes=checkpoint_hashes, aridity_tags=aridity_tags)
                    for name, path in staged.items()}
         raw_yearly = None
         if yearly:
@@ -363,7 +380,8 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
             raw_yearly_staged.unlink(missing_ok=True)
             profile = {**targets["unet"].profile, "count": 1}
             raw_yearly = stack.enter_context(rasterio.open(raw_yearly_staged, "w", **profile))
-            raw_yearly.update_tags(**{**targets["unet"].tags(),
+            raw_yearly.update_tags(**{**{k: v for k, v in targets["unet"].tags().items()
+                                       if not k.startswith("aridity_") and k != "fraction_combination"},
                 "postprocessing_formula": "none",
                 "upland_fraction_source": "none", "upland_mask_year": "none",
                 "mask_year_policy": "none",
@@ -396,8 +414,13 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
                 local = np.s_[local_row0:row_write1 - row0, local_col0:col_write1 - col0]
                 fraction = upland["upland_fraction"][
                     mask_index, row0:row0 + tile_size, col0:col0 + tile_size]
+                aridity_fraction = (aridity.read(1, window=Window(col0, row0, tile_size, tile_size),
+                                                masked=True).filled(np.nan)
+                                    if aridity is not None else None)
                 raw_valid_cells += int(valid[local].sum())
                 support = valid[local] & np.isfinite(fraction[local])
+                if aridity_fraction is not None:
+                    support &= np.isfinite(aridity_fraction[local])
                 if not valid[local].any():
                     continue
                 drivers = (drivers - x_mean) / x_std
@@ -427,7 +450,9 @@ def run_unet(year, output_dir=PRODUCT_DIR, upland_path=UPLAND_PATH,
                     raw_total += uptake_budget(raw_local, rasterio.windows.transform(window, grid.transform), year)
                 for name, values in monthly.items():
                     processed = name != "base" or not unprocessed_base
-                    adjusted = process_monthly_tile(values, fraction if processed else np.ones_like(fraction), valid)
+                    adjusted = process_monthly_tile(
+                        values, fraction if processed else np.ones_like(fraction), valid,
+                        aridity_fraction if processed else None)
                     targets[name].write(adjusted[(slice(None), *local)], window=window)
                     product_valid_cells[name] += int((support if processed else valid[local]).sum())
                 if raw_yearly is not None:
@@ -464,6 +489,9 @@ def main():
     parser.add_argument("--unet-checkpoint", type=Path, default=UNET_CHECKPOINT)
     parser.add_argument("--unprocessed-base", action="store_true", help="Keep Base monthly products in raw physical units")
     parser.add_argument("--upland-fraction", type=Path, default=UPLAND_PATH)
+    parser.add_argument("--use-aridity-mask", action="store_true",
+                        help="Append the static AI>=0.03 fraction to GWL-adjusted flux; default: GWL only")
+    parser.add_argument("--aridity-fraction", type=Path, default=ARIDITY_PATH)
     parser.add_argument("--yearly", action="store_true",
                         help="Also derive annual TIFFs and PDFs with mandatory annual uptake")
     parser.add_argument("--yearly-output-dir", type=Path, default=YEARLY_DIR)
@@ -482,6 +510,8 @@ def main():
     parser.add_argument("--review-upland", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.postprocess_existing:
+        if args.use_aridity_mask:
+            parser.error("Legacy annual postprocessing is GWL-only; use upland_postprocessing.py for existing monthly products")
         from upland_postprocessing import PROCESSED_DIR, preflight, postprocess_year
         output_dir = args.processed_output_dir or PROCESSED_DIR
         preflight(args.years, args.upland_fraction, RAW_DIR, output_dir)
@@ -494,7 +524,8 @@ def main():
         run_unet(year, args.output_dir, args.upland_fraction,
                  args.yearly, args.yearly_output_dir, args.skip_existing, args.data_dir,
                  args.base_checkpoint, args.unet_checkpoint, args.unprocessed_base,
-                 args.no_yearly_plots, args.overwrite, args.verify_existing)
+                 args.no_yearly_plots, args.overwrite, args.verify_existing,
+                 args.aridity_fraction if args.use_aridity_mask else None)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import rasterio
 from rasterio.windows import Window
 
 from common import (UNITS, FLUX_LABEL, signature, write_json, save_figure, flux_cmap,
-                    cached_coastline, product_metadata, TRAINING, selected_checkpoints)
+                    cached_coastline, product_metadata, postprocess_product, TRAINING, selected_checkpoints)
 
 
 def weighted_mean(months, days, monthly_total=False, positive_uptake=False):
@@ -49,15 +49,16 @@ def statistics(values, limits=None):
     return result
 
 
-def mean_product(config):
+def mean_monthly_products(config):
     start, end = config["years"]
     sources, tags = [], []
     for year in range(start, end + 1):
         path, metadata = product_metadata(config, year)
         sources.append(path)
         tags.append(metadata)
-    for key in ("base_checkpoint", "unet_checkpoint", "upland_fraction_source", "mask_year_policy"):
-        if len({t[key] for t in tags}) != 1:
+    for key in ("base_checkpoint", "unet_checkpoint", "upland_fraction_source", "mask_year_policy",
+                "postprocessing_formula", "aridity_fraction_source", "aridity_fraction_sha256"):
+        if len({t.get(key) for t in tags}) != 1:
             raise ValueError(f"Monthly final products mix {key}")
     identity = {"algorithm": "day_weighted_native_complete_period_v1",
                 "sources": signature(sources), "years": config["years"]}
@@ -107,6 +108,19 @@ def mean_product(config):
     np.savez_compressed(temp, values=values, lat=lat, lon=lon)
     temp.replace(cache)
     write_json(sidecar, {"identity": identity, "audit": audit})
+    return values, lat, lon, audit
+
+
+def mean_product(config):
+    values, lat, lon, audit = mean_monthly_products(config)
+    path, _ = product_metadata(config, config["years"][0])
+    # A static multiplier commutes with the day-weighted mean. Keep the existing
+    # GWL-only cache reusable and apply aridity to the displayed mean and budget.
+    with rasterio.open(path) as source:
+        values, tags = postprocess_product(values, source, config)
+    audit = {**audit, "product_metadata": tags,
+             "mask": "Annual GWL upland and static AI>=0.03 aridity fractions; strict complete-period support",
+             "statistics": statistics(values, config["global_limits"])}
     return values, lat, lon, audit
 
 

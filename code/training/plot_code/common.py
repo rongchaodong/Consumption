@@ -95,7 +95,8 @@ def save_figure(fig, stem, config, metadata):
     paths = [config["output_dir"] / f"{stem}.{ext}" for ext in ("pdf", "png")]
     for path in paths:
         temporary = path.with_name(f"{path.stem}.part{path.suffix}")
-        fig.savefig(temporary, dpi=config["dpi"], bbox_inches="tight", pad_inches=0.05)
+        dpi = config.get("pdf_dpi", 600) if path.suffix == ".pdf" else config["dpi"]
+        fig.savefig(temporary, dpi=dpi, bbox_inches="tight", pad_inches=0.05)
         temporary.replace(path)
     plt.close(fig)
     write_json(config["output_dir"] / f"{stem}.json", {**metadata, "outputs": paths})
@@ -159,13 +160,14 @@ def add_sites(axis, samples, annotate=None):
 
 def product_metadata(config, year, model="residual"):
     import rasterio
+    from upland_postprocessing import GWL_FORMULA, ARIDITY_FORMULA
     prefix = "005deg_residual" if model == "residual" else "05deg_base"
     path = config["product_dir"] / f"{prefix}_{year}.tif"
     with rasterio.open(path) as src:
         tags = src.tags()
         if (src.count != 12 or src.crs.to_epsg() != 4326 or src.res != (0.05, 0.05)
                 or tags.get("year") != str(year) or tags.get("units") != UNITS
-                or tags.get("postprocessing_formula") != "monthly_physical_flux * annual_upland_fraction"
+                or tags.get("postprocessing_formula") not in (GWL_FORMULA, ARIDITY_FORMULA)
                 or tags.get("sign_convention") != "negative denotes uptake; positive denotes emission"):
             raise ValueError(f"Expected the documented monthly upland-adjusted product: {path}")
         for month in range(1, 13):
@@ -173,3 +175,29 @@ def product_metadata(config, year, model="residual"):
                 raise ValueError(f"Incorrect monthly chronology: {path}, band {month}")
         require_selected_checkpoints(tags, final=model == "residual")
         return path, tags
+
+
+def postprocess_product(values, source, config, window=None):
+    """Complete GWL-only products with static aridity; never apply it twice."""
+    import rasterio
+    from upland_postprocessing import (GWL_FORMULA, ARIDITY_FORMULA, aridity_metadata,
+                                       assert_aridity_alignment, multiply_upland)
+
+    tags = source.tags()
+    metadata = aridity_metadata(config["aridity_path"])
+    with rasterio.open(config["aridity_path"]) as aridity:
+        assert_aridity_alignment(source, aridity)
+        if tags["postprocessing_formula"] == ARIDITY_FORMULA:
+            for key in ("aridity_fraction_source", "aridity_fraction_sha256"):
+                if tags.get(key) != metadata[key]:
+                    raise ValueError(f"Monthly product uses a different aridity mask: {key}")
+            return values, tags
+        if (tags["postprocessing_formula"] != GWL_FORMULA
+                or tags.get("aridity_fraction_source", "none") != "none"):
+            raise ValueError("Expected a GWL-only product before appending aridity")
+        fraction = aridity.read(1, window=window, masked=True).filled(np.nan)
+    return multiply_upland(values, fraction), {
+        **tags, **metadata, "postprocessing_formula": ARIDITY_FORMULA,
+        "aridity_applied_during_plotting": True,
+        "nan_policy": "Preserve invalid predictions; missing aridity support gives NaN",
+    }

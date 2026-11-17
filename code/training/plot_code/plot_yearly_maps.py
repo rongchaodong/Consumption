@@ -13,7 +13,7 @@ import rasterio
 
 from common import (FLUX_LABEL, UNITS, cached_coastline, configure_style,
                     flux_cmap, load_config, signature)
-from extrapolation_005deg import BUDGET_METHOD
+from extrapolation_005deg import BUDGET_METHOD, GWL_FORMULA, ARIDITY_FORMULA
 
 
 MAPS = (
@@ -31,8 +31,8 @@ def read_yearly(path, year, checkpoints, unet, processed):
                 or source.res != (0.05, 0.05) or tags.get("year") != str(year)
                 or tags.get("units") != UNITS):
             raise ValueError(f"Expected an annual physical-unit 0.05-degree map: {path}")
-        formula = "monthly_physical_flux * annual_upland_fraction" if processed else "none"
-        if tags.get("postprocessing_formula") != formula:
+        formulas = (GWL_FORMULA, ARIDITY_FORMULA) if processed else ("none",)
+        if tags.get("postprocessing_formula") not in formulas:
             raise ValueError(f"Unexpected postprocessing in {path}")
         for name in (("base", "unet") if unet else ("base",)):
             for suffix in ("checkpoint", "checkpoint_sha256"):
@@ -59,6 +59,32 @@ def annual_uptake(year, source, values, tags):
     return total
 
 
+def yearly_figure(values, lon_edges, lat_edges, title, coastline, limits,
+                  cmap=None, color_label=FLUX_LABEL, extend="both"):
+    """Use the same native-grid Robinson map for yearly products and mask comparisons."""
+    fig, axis = plt.subplots(figsize=(10, 5.5), subplot_kw={"projection": ccrs.Robinson()})
+    fig.subplots_adjust(left=0.015, right=0.985, top=0.86, bottom=0.17)
+    axis.set_global()
+    axis.set_facecolor("0.92")
+    cmap = (cmap or flux_cmap()).copy()
+    cmap.set_bad((0, 0, 0, 0))
+    # Preserve native cells while bounding the memory used by projection.
+    for row in range(0, len(values), 128):
+        end = min(row + 128, len(values))
+        image = axis.pcolormesh(
+            lon_edges, lat_edges[row:end + 1], values[row:end],
+            transform=ccrs.PlateCarree(), shading="flat", cmap=cmap,
+            vmin=limits[0], vmax=limits[1], rasterized=True)
+    axis.add_geometries(coastline, ccrs.PlateCarree(), facecolor="none",
+                        edgecolor="0.25", linewidth=0.35)
+    axis.set_title(title, fontsize=16, pad=12)
+    color_axis = fig.add_axes([0.23, 0.085, 0.54, 0.025])
+    bar = fig.colorbar(image, cax=color_axis, orientation="horizontal", extend=extend)
+    bar.set_label(color_label, fontsize=13)
+    bar.ax.tick_params(labelsize=12)
+    return fig
+
+
 def plot_year(year, yearly_dir, config, checkpoints, coastline):
     paths = []
     for filename, stem, title, unet, processed in MAPS:
@@ -66,28 +92,12 @@ def plot_year(year, yearly_dir, config, checkpoints, coastline):
         values, lon_edges, lat_edges, tags = read_yearly(
             source, year, checkpoints, unet, processed)
         total = annual_uptake(year, source, values, tags)
-        fig, axis = plt.subplots(figsize=(10, 5.5), subplot_kw={"projection": ccrs.Robinson()})
-        fig.subplots_adjust(left=0.015, right=0.985, top=0.86, bottom=0.17)
-        axis.set_global()
-        axis.set_facecolor("0.92")
-        cmap = flux_cmap()
-        cmap.set_bad((0, 0, 0, 0))
-        # Preserve native cells while bounding the memory used by projection.
-        for row in range(0, len(values), 128):
-            end = min(row + 128, len(values))
-            image = axis.pcolormesh(
-                lon_edges, lat_edges[row:end + 1], values[row:end],
-                transform=ccrs.PlateCarree(), shading="flat", cmap=cmap,
-                vmin=config["global_limits"][0], vmax=config["global_limits"][1],
-                rasterized=True)
-        axis.add_geometries(coastline, ccrs.PlateCarree(), facecolor="none",
-                            edgecolor="0.25", linewidth=0.35)
-        axis.set_title(f"{year} annual mean soil methane flux | {title}\n"
-                       f"Annual net uptake: {total:.2f} Tg CH₄ yr⁻¹", fontsize=16, pad=12)
-        color_axis = fig.add_axes([0.23, 0.085, 0.54, 0.025])
-        bar = fig.colorbar(image, cax=color_axis, orientation="horizontal", extend="both")
-        bar.set_label(FLUX_LABEL, fontsize=13)
-        bar.ax.tick_params(labelsize=12)
+        if tags["postprocessing_formula"] == ARIDITY_FORMULA:
+            title = "U-Net, upland + aridity adjusted"
+        fig = yearly_figure(
+            values, lon_edges, lat_edges,
+            f"{year} annual mean soil methane flux | {title}\n"
+            f"Annual net uptake: {total:.2f} Tg CH₄ yr⁻¹", coastline, config["global_limits"])
         metadata = dict(year=year, units=UNITS, source=signature([source]),
                         source_metadata=tags, checkpoints=checkpoints,
                         color_limits=config["global_limits"],
