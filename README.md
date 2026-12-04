@@ -57,7 +57,7 @@ To calculate a regional or annual total, multiply each monthly band by the actua
 
 | Resource | URL |
 | --- | --- |
-| Zenodo data record and dataset DOI | `ZENODO_DOI_URL` |
+| Zenodo data record and dataset DOI | `[ZENODO_DOI_URL](https://zenodo.org/records/24837603)` |
 | GitHub source repository | `https://github.com/rongchaodong/Consumption/tree/main` |
 
 The scripts in `code/preprocessing/` harmonize chamber observations, prepare gridded inputs, and derive the two fractions. In `code/training/`, `train_all_base_ale.pbs` launches the baseline fit, `train_residual_downscaler.py` implements spatial refinement, and `extrapolation_005deg.py` writes the monthly product. The PBS scripts record the original HPC configuration and expect local paths to the model inputs.
