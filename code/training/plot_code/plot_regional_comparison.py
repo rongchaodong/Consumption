@@ -3,7 +3,9 @@ import calendar
 
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 import numpy as np
 import rasterio
 from rasterio.windows import Window, bounds
@@ -109,7 +111,14 @@ def plot_figure(config):
     regions = [load_region(config, config["japan_case"], 2004), load_region(config, "Norway", 2022)]
     fig, axes = plt.subplots(2, 3, figsize=(11.5, 9.2), subplot_kw={"projection": ccrs.PlateCarree()})
     fig.subplots_adjust(left=0.065, right=0.985, top=0.92, bottom=0.14, wspace=0.12, hspace=0.32)
+    lower, upper = config["regional_limits"]
+    cmap = flux_cmap()
+    cmap.set_over(cmap(1.0))
+    norm = Normalize(vmin=lower, vmax=upper)
+    ticks = MaxNLocator(nbins=5, integer=True).tick_values(lower, upper)
+    ticks = ticks[(ticks >= lower) & (ticks <= upper)]
     audit = {"month": config["month"], "color_limits": config["regional_limits"], "cases": [],
+             "color_normalization": {"type": "linear", "ticks": ticks.tolist()},
              "checkpoints": selected_checkpoints(),
              "rmse_method": "Individual chamber observations in the displayed month; Base/final share the same finite observations; physical mg CH4 m-2 day-1; all-data fit, not held-out validation",
              "product": "Raw LSTM on native ERA5 driver cells; U-Net * annual upland fraction * static aridity fraction",
@@ -134,8 +143,8 @@ def plot_figure(config):
             else:
                 key = ("base", "residual")[j - 1]
                 image = axis.imshow(region["outputs"][key], origin="upper", extent=region["extent"],
-                                    transform=ccrs.PlateCarree(), interpolation="nearest", cmap=flux_cmap(),
-                                    vmin=config["regional_limits"][0], vmax=config["regional_limits"][1], rasterized=True)
+                                    transform=ccrs.PlateCarree(), interpolation="nearest", cmap=cmap,
+                                    norm=norm, rasterized=True)
             add_grid(axis, region["extent"], region["target_extent"])
             add_sites(axis, samples, values_at_sites[j])
             axis.set_title(titles[j], fontsize=15)
@@ -152,7 +161,7 @@ def plot_figure(config):
                 key: [float(v) if np.isfinite(v) else None for v in vals]
                 for key, vals in zip(("observed", "base", "final"), values_at_sites)}})
     cax = fig.add_axes([0.34, 0.065, 0.47, 0.019])
-    bar = fig.colorbar(image, cax=cax, orientation="horizontal", extend="both")
+    bar = fig.colorbar(image, cax=cax, orientation="horizontal", extend="min", ticks=ticks)
     bar.set_label(FLUX_LABEL, fontsize=14)
     bar.ax.tick_params(labelsize=12)
     fig.legend(handles=[Line2D([], [], marker="o", linestyle="none", color="#c62828", markersize=5, label="Chamber site")],

@@ -9,8 +9,10 @@ from unittest.mock import patch
 from matplotlib.axes import Axes
 
 import numpy as np
+from netCDF4 import Dataset
 
-from plot_global_comparison import weighted_mean, edges, annual_budget, cell_areas
+from plot_global_comparison import (weighted_mean, edges, annual_budget, baseline_fractions, cell_areas,
+                                    vegetation_cell_uptake, mean_memo, mean_tem)
 from plot_high_resolution_10m import class_fraction, local_aridity
 from plot_regional_comparison import paired_rmse, raw_lstm_region
 from common import require_selected_checkpoints, postprocess_product
@@ -31,6 +33,67 @@ class ScientificAggregationTests(unittest.TestCase):
         self.assertEqual(result[0], 0.)
         self.assertTrue(np.isnan(result[1:]).all())
 
+    def test_memo_keeps_partial_cells_and_weights_their_valid_days(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memo.nc"
+            with Dataset(path, "w") as source:
+                source.description = "Monthly uptake for 1990-2009"
+                for name, coordinates in (("Time", np.arange(1, 241)), ("Lat", [0.5]), ("Lon", [0.5, 1.5, 2.5])):
+                    source.createDimension(name, len(coordinates))
+                    source.createVariable(name, "f8", (name,))[:] = coordinates
+                source["Time"].units = "months"
+                uptake = source.createVariable("CH4uptake", "f4", ("Time", "Lat", "Lon"), fill_value=np.nan)
+                uptake.units = "mgCH4/m2/month"
+                uptake[24:36, 0, 0] = 2 * np.array([31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31])
+                uptake[24:26, 0, 1] = [62., 0.]
+            config = {"memo_path": path, "years": [1992, 1992], "global_limits": [-4, 1]}
+            values, _, _, audit, budget_flux = mean_memo(config)
+        np.testing.assert_allclose(values, [[-2., -62. / 60., np.nan]])
+        np.testing.assert_allclose(budget_flux, [[-2., -62. / 366., np.nan]])
+        self.assertEqual(audit["partial_time_cells_included"], 1)
+        self.assertEqual(audit["statistics"]["valid_cells"], 2)
+
+    def test_baseline_aggregates_fine_joint_fractions_by_full_cell_area(self):
+        import rasterio
+        from rasterio.transform import from_origin
+
+        with tempfile.TemporaryDirectory() as directory:
+            aridity_path = Path(directory) / "aridity.tif"
+            upland_path = Path(directory) / "upland.nc"
+            transform = from_origin(10, 70, .05, .05)
+            aridity = np.ones((20, 20), dtype=np.float32)
+            aridity[:5, :10] = .5
+            aridity[:10, 10:] = np.nan
+            aridity[10:, 10:] = 0
+            with rasterio.open(aridity_path, "w", driver="GTiff", height=20, width=20, count=1,
+                               crs="EPSG:4326", transform=transform, dtype="float32", nodata=np.nan) as output:
+                output.write(aridity, 1)
+                output.update_tags(threshold_ai="0.03", climatology="1970-2000")
+
+            with Dataset(upland_path, "w") as source:
+                for name, size in (("year", 2), ("lat", 20), ("lon", 20), ("bounds", 2)):
+                    source.createDimension(name, size)
+                source.createVariable("year", "i4", ("year",))[:] = [2000, 2001]
+                source.createVariable("crs", "i4").epsg_code = "EPSG:4326"
+                for name, origin, step in (("lat", transform.f, transform.e), ("lon", transform.c, transform.a)):
+                    source.createVariable(name, "f8", (name,))[:] = origin + (np.arange(20) + .5) * step
+                    cell_edges = origin + np.arange(21) * step
+                    source.createVariable(name + "_bounds", "f8", (name, "bounds"))[:] = np.column_stack(
+                        (cell_edges[:-1], cell_edges[1:]))
+                upland = np.ones((2, 20, 20), dtype=np.float32)
+                upland[0, 5:10, :10] = 0
+                upland[1, :5, :10] = 0
+                upland[1, 0, :10] = np.nan
+                source.createVariable("upland_fraction", "f4", ("year", "lat", "lon"), fill_value=np.nan)[:] = upland
+
+            config = {"upland_path": upland_path, "aridity_path": aridity_path, "years": [1999, 2001]}
+            fractions, _ = baseline_fractions(config, [69.25, 69.75], [10.25, 10.75])
+
+        top, next_row, middle, bottom = np.sin(np.deg2rad([70, 69.95, 69.75, 69.5]))
+        np.testing.assert_allclose(fractions[2000], [[1, 0], [.5 * (next_row - middle) / (top - bottom), np.nan]])
+        np.testing.assert_allclose(fractions[2001], [[1, 0], [(middle - bottom) / (top - bottom), np.nan]])
+        np.testing.assert_array_equal(fractions[1999], fractions[2000])
+
     def test_gwl_ocean_unknown_and_source_invalid_are_excluded(self):
         fraction, coverage = class_fraction(np.array([[0, 180, 187, 188, 255, 0]]),
                                             np.array([[True, True, True, True, True, False]]))
@@ -44,6 +107,30 @@ class ScientificAggregationTests(unittest.TestCase):
     def test_native_centers_are_preserved_at_poles(self):
         np.testing.assert_equal(edges([90, 89.5, 89], True), [90, 89.75, 89.25, 88.75])
 
+    def test_historical_tem_grid_uses_centers_and_omits_empty_polar_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tem.nc"
+            with Dataset(path, "w") as source:
+                coords = {"month": np.arange(1, 13), "year": [2000],
+                          "longitude": np.arange(-180., 180., 0.5),
+                          "latitude": np.arange(90., -90., -0.5)}
+                for name, values in coords.items():
+                    source.createDimension(name, len(values))
+                    source.createVariable(name, "f8", (name,))[:] = values
+                var = source.createVariable("ch4_oxidation", "f4", tuple(coords), fill_value=np.nan,
+                                            chunksizes=(12, 1, 60, 60))
+                var.unit = "mg/m2/day"
+                var.description = "CH4 oxidation from soil sink"
+                var[:, 0, -1, 1] = -2.
+                var[:, 0, 0, -1] = 0.
+            config = {"tem_path": path, "years": [2000, 2000], "global_limits": [-4, 1]}
+            values, lat, lon, _ = mean_tem(config)
+            np.testing.assert_array_equal(lat, np.arange(89.75, -89.5, -0.5))
+            np.testing.assert_array_equal(lon, np.arange(-179.75, 180., 0.5))
+            self.assertEqual(np.isfinite(values).sum(), 2)
+            self.assertEqual(values[0, -1], -2.)
+            self.assertEqual(values[-1, 0], 0.)
+
     def test_spherical_areas_sum_to_whole_earth(self):
         areas = cell_areas([-45., 45.], [-90., 90.])
         self.assertAlmostEqual(areas.sum() / (4 * np.pi * 6371000.**2), 1.)
@@ -56,6 +143,20 @@ class ScientificAggregationTests(unittest.TestCase):
         self.assertAlmostEqual(result["signed_net_flux_tg_ch4_year"], expected_net_flux)
         self.assertAlmostEqual(result["net_uptake_tg_ch4_year"], -expected_net_flux)
         self.assertEqual(result["valid_cells"], 3)
+
+    def test_vegetation_integration_splits_native_cells_at_poles_and_dateline(self):
+        lat, lon = [90., 0., -90.], [-180., -90., 0., 90.]
+        flux = np.array([[-4., 0., np.nan, 0.], [0., 2., 0., 0.], [0., 0., 0., 0.]])
+        result = vegetation_cell_uptake(flux, lat, lon, [-45., 45.], [-135., -45., 45., 135.], 366, 1)
+        # The polar sink straddles the dateline. The equatorial source is
+        # centered at 90°W and splits evenly between four vegetation cells.
+        middle = np.sin(np.pi / 4)
+        cap = 1 - middle
+        scale = 6371000.0**2 * np.pi / 4 * 366 * 1e-15
+        expected = scale * np.array([[-2 * middle, -2 * middle, 0., 0.],
+                                    [4 * cap - 2 * middle, -2 * middle, 0., 4 * cap]])
+        np.testing.assert_allclose(result, expected, atol=1e-12)
+        self.assertAlmostEqual(result.sum(), annual_budget(flux, lat, lon, 366, 1)["net_uptake_tg_ch4_year"])
 
     def test_rmse_uses_individual_observations_on_common_support(self):
         n, scores = paired_rmse([-1., -3., -4.], [0., -1., -3.], [-2., -2., np.nan])

@@ -8,11 +8,11 @@
   ],
   "global_limits": [
     -4.0,
-    1.0
+    0.0
   ],
   "regional_limits": [
-    -4.0,
-    1.0
+    -5.0,
+    0.0
   ],
   "high_resolution_limits": null,
   "high_resolution_zero_bar_fraction": 0.08,

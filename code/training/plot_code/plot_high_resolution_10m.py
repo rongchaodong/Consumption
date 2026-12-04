@@ -4,6 +4,7 @@ import sys
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
 from matplotlib.colors import FuncNorm, LinearSegmentedColormap
+from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
@@ -14,7 +15,8 @@ from rasterio.warp import reproject, transform_bounds, Resampling
 from rasterio.windows import from_bounds, Window
 
 from common import (ROOT, UNITS, FLUX_LABEL, flux_cmap,
-                    cached_basemap, signature, save_figure, write_json)
+                    add_sites, cached_basemap, read_chambers, signature, save_figure, write_json)
+from plot_regional_comparison import paired_rmse
 
 
 def shared_color_scale(limits, zero_fraction=0.08):
@@ -197,8 +199,11 @@ def load_case(config, slug, year):
 
 
 def plot_figure(config):
-    from plot_local_10m_unet import cell_bounds
+    from plot_local_10m_unet import cell_bounds, sample_outputs
     cases = [load_case(config, "kilpisjarvi", 2018), load_case(config, "pallas", 2019)]
+    chamber_seed = 42
+    chamber_counts = {"kilpisjarvi": 3, "pallas": 4}
+    rng = np.random.default_rng(chamber_seed)
     processed = all("processed" in item[1] for item in cases)
     columns = 4 if processed else 3
     zero_fraction = config.get("high_resolution_zero_bar_fraction", 0.08)
@@ -207,11 +212,23 @@ def plot_figure(config):
     audit = {"units": UNITS, "color_limits": {},
              "color_scale_method": "Each case has its own colorbar. Within that row, Base, raw U-Net and postprocessed U-Net share the same physical normalization: a linear detailed uptake interval followed by a compressed pale interval ending at zero (pure white). Colorbar break marks this compression; no flux values are altered.",
              "compressed_bar_fraction": zero_fraction,
-             "zero_color": "#ffffff", "colorbar_count": len(cases), "chamber_markers_shown": False,
+             "zero_color": "#ffffff", "colorbar_count": len(cases), "chamber_markers_shown": True,
+             "chamber_sampling_seed": chamber_seed,
+             "rmse_method": "Unweighted July RMSE at the displayed chamber sites, using the same finite observations and their native 10 m pixels for every displayed model.",
              "postprocessing_panel_included": processed, "cases": [],
              "basemap": "none" if config["without_basemap"] else "cached OpenStreetMap"}
     colorbars = []
     for i, (case, values, transform, crs, metadata) in enumerate(cases):
+        samples = read_chambers(config, case["year"], config["month"])
+        inside = [(r, c) in case["cells"] for r, c in zip(samples["row"], samples["col"])]
+        samples = {key: value[inside] for key, value in samples.items()}
+        metadata["n_chambers"] = len(samples["flux"])
+        if not metadata["n_chambers"]:
+            raise ValueError(f"No July chamber observations in the selected cells for {case['name']}, {case['year']}")
+        count = chamber_counts[case["slug"]]
+        selected = rng.choice(metadata["n_chambers"], size=count, replace=False)
+        samples = {key: value[selected] for key, value in samples.items()}
+        metadata["n_chambers_shown"] = count
         limits = config["high_resolution_limits"]
         if limits is None:
             raw = values["final"][np.isfinite(values["final"])]
@@ -229,13 +246,25 @@ def plot_figure(config):
         extent = (west - 0.008, east + 0.008, south - 0.008, north + 0.008)
         names = [None, "base", "final"] + (["processed"] if processed else [])
         titles = ["Local context", "LSTM", "U-Net, before postprocessing", "U-Net × post process"]
+        predictions = sample_outputs({key: values[key] for key in names[1:]}, transform, crs,
+                                     samples["longitude"], samples["latitude"])
+        n_used, rmses = paired_rmse(samples["flux"], *predictions.values())
+        rmse = dict(zip(predictions, rmses))
+        metadata["rmse"] = {**rmse, "n_used": n_used, "units": UNITS}
+        values_at_chambers = {"observed": samples["flux"], **predictions}
+        metadata["values_at_chambers"] = {
+            name: [float(value) if np.isfinite(value) else None for value in flux]
+            for name, flux in values_at_chambers.items()
+        }
         for j, (axis, key) in enumerate(zip(axes[i], names)):
             axis.set_extent(extent, crs=ccrs.PlateCarree())
             axis.set_facecolor("0.92")
+            title = titles[j]
             if key is None:
                 if not config["without_basemap"]:
                     cached_basemap(axis, config["high_resolution_basemap_cache"], 12)
             else:
+                title += f"\nRMSE = {rmse[key]:.3f}"
                 image = axis.imshow(values[key], origin="upper", extent=(left, right, bottom, top),
                                     transform=ccrs.epsg(crs.to_epsg()), interpolation="nearest",
                                     regrid_shape=max(values[key].shape),
@@ -244,6 +273,7 @@ def plot_figure(config):
                 x0, y0, x1, y1 = cell_bounds(r, c)
                 axis.add_patch(Rectangle((x0, y0), x1-x0, y1-y0, fill=False, edgecolor="black",
                                          linewidth=0.65, transform=ccrs.PlateCarree(), zorder=6))
+            add_sites(axis, samples, values_at_chambers["observed" if key is None else key])
             grid = axis.gridlines(draw_labels=True, linewidth=0.3, alpha=0.4, x_inline=False, y_inline=False)
             grid.top_labels = grid.right_labels = False
             grid.left_labels = j == 0
@@ -252,7 +282,7 @@ def plot_figure(config):
             grid.xformatter = LongitudeFormatter(number_format=".2f")
             grid.yformatter = LatitudeFormatter(number_format=".2f")
             grid.xlabel_style = grid.ylabel_style = {"size": 15}
-            axis.set_title(titles[j], fontsize=18)
+            axis.set_title(title, fontsize=18)
         axes[i, 0].text(0, 1.15, f"({chr(97 + i)}) {case['name']}, July {case['year']}",
                         transform=axes[i, 0].transAxes, fontsize=18)
         audit["cases"].append(metadata)
@@ -276,6 +306,9 @@ def plot_figure(config):
             for dx in (-0.005, 0.005):
                 bar.ax.plot([cut + dx - 0.004, cut + dx + 0.004], [y - 0.18, y + 0.18],
                             color="0.2", lw=0.8, transform=bar.ax.transAxes, clip_on=False, zorder=5)
+    fig.legend(handles=[Line2D([], [], marker="o", linestyle="none", color="#c62828",
+                               markersize=5, label="Chamber site")],
+               loc="lower left", bbox_to_anchor=(0.04, 0.055), frameon=False, fontsize=15)
     # fig.text(0.5, 0.012, "Each case has its own colorbar; right end compressed to 0 (white). Outlines: 0.05° cells. GWL support: nominal 30 m.",
     #          ha="center", fontsize=9)
     return save_figure(fig, "high_resolution_10m_kilpisjarvi_2018_pallas_2019", config, audit)

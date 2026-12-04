@@ -7,6 +7,7 @@ import sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import PowerNorm
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -108,6 +109,15 @@ def flux_cmap():
     cmap = plt.get_cmap("Blues_r").copy()
     cmap.set_bad("0.92")
     return cmap
+
+
+def nonlinear_flux_scale(limits):
+    lower, upper = limits
+    cmap = flux_cmap()
+    cmap.set_over(cmap(1.0))
+    norm = PowerNorm(gamma=2, vmin=lower, vmax=upper)
+    ticks = lower + (upper - lower) * np.array([0, .5, .75, 1])
+    return cmap, norm, ticks
 
 
 def read_chambers(config, year, month):
